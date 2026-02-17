@@ -35,7 +35,7 @@ def _solve(network, cost_functions, delays, demand, objective_fn):
                       options={'ftol': 1e-12, 'maxiter': 1000})
 
     x = A @ result.x
-    social_cost = sum(cf.marginal_social_cost(x[e], delays[e])
+    social_cost = sum(cf.social_cost_term(x[e], delays[e])
                       for e, cf in enumerate(cost_functions))
     return result.x, x, social_cost
 
@@ -43,7 +43,7 @@ def _solve(network, cost_functions, delays, demand, objective_fn):
 def solve_social_optimum(network, cost_functions, delays, demand):
     """Minimize total social cost: sum_e x_e * c_e(x_e)."""
     return _solve(network, cost_functions, delays, demand,
-                  lambda cf, x, d: cf.marginal_social_cost(x, d))
+                  lambda cf, x, d: cf.social_cost_term(x, d))
 
 
 def solve_wardrop_equilibrium(network, cost_functions, delays, demand):

@@ -17,7 +17,7 @@ Each Monte Carlo sample:
 3. **Searches** over all grid-aligned delay splits (full Cartesian product across junctions) to find the TLC policy minimizing Wardrop social cost
 4. **Records** the ratio SC_min_TLC / SO_naive
 
-Samples are optionally filtered to cases where SO_naive improves at least 5% over WE_naive, ensuring the comparison is meaningful.
+Samples are optionally filtered to cases where `SO_naive <= (1 - threshold) * WE_naive`, i.e., the social optimum is at least 5% better than the Wardrop equilibrium under naive delays. This ensures the comparison is meaningful.
 
 ## Networks
 
@@ -39,7 +39,7 @@ Parameters (free-flow times, capacities, coefficients) are sampled uniformly per
 ## Solvers
 
 - **Social Optimum**: Minimizes total social cost `sum_e x_e * c_e(x_e)` via SLSQP
-- **Wardrop Equilibrium**: Beckmann formulation -- minimizes `sum_e integral_0^{x_e} c_e(t) dt` via SLSQP
+- **Wardrop Equilibrium**: Beckmann formulation -- minimizes `sum_e integral_0^{x_e} c_e(t) dt` via SLSQP. The optimization objective is the Beckmann integral, but the returned value is the social cost (for direct comparison with SO).
 
 Both use a path-based formulation with flow conservation constraints.
 

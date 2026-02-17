@@ -22,7 +22,7 @@ class BPRCost:
                 + self.free_flow * self.alpha / (self.capacity ** b * (b + 1)) * x ** (b + 1)
                 + delay * x)
 
-    def marginal_social_cost(self, x, delay=0.0):
+    def social_cost_term(self, x, delay=0.0):
         """x * c(x) for social cost."""
         return x * self.cost(x, delay)
 
@@ -40,5 +40,5 @@ class PolynomialCost:
         """Integral of c(t) dt from 0 to x."""
         return sum(a / (k + 1) * x ** (k + 1) for k, a in enumerate(self.coeffs)) + delay * x
 
-    def marginal_social_cost(self, x, delay=0.0):
+    def social_cost_term(self, x, delay=0.0):
         return x * self.cost(x, delay)
