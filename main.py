@@ -9,12 +9,33 @@ from simulation import run_simulation
 
 def _make_filename(config):
     cost_type = config['cost_function_type']
+    method = config.get('policy_search_method', 'brute_force')
+
     if cost_type == 'polynomial':
-        return f"N{config['N']}_step{config['tlc_grid_step']}_rank{config['poly_max_rank']}"
+        base = f"N{config['N']}_rank{config['poly_max_rank']}"
     elif cost_type == 'bpr':
-        return f"N{config['N']}_step{config['tlc_grid_step']}_alpha{config['bpr_alpha']}_beta{config['bpr_beta']}"
+        base = f"N{config['N']}_alpha{config['bpr_alpha']}_beta{config['bpr_beta']}"
     else:
         raise ValueError(f"Unknown cost function type: {cost_type}")
+
+    if method == 'brute_force':
+        suffix = f"_brute_step{config['tlc_grid_step']}"
+    elif method == 'gradient':
+        suffix = (f"_gradient"
+                  f"_iter{config['policy_search_max_iter']}"
+                  f"_r{config['policy_search_n_restarts']}"
+                  f"_eta{config['policy_search_step_size']}"
+                  f"_eps{config['policy_search_fd_eps']}")
+    elif method == 'fkm':
+        suffix = (f"_fkm"
+                  f"_iter{config['policy_search_max_iter']}"
+                  f"_r{config['policy_search_n_restarts']}"
+                  f"_eta{config['policy_search_step_size']}"
+                  f"_delta{config['fkm_delta']}")
+    else:
+        suffix = f"_{method}"
+
+    return base + suffix
 
 
 def _plot_single(ax, ratios, name, tag, n_valid, label):
@@ -42,6 +63,7 @@ def plot_results(results, config):
         return
 
     cost_type = config['cost_function_type']
+    method = config.get('policy_search_method', 'brute_force')
     tag = f"poly_rank" if cost_type == 'polynomial' else cost_type
     base_name = _make_filename(config)
 
@@ -53,7 +75,7 @@ def plot_results(results, config):
                 print(f"\n  No {subset} samples for {name} — skipping.")
                 continue
 
-            out_dir = os.path.join(folder, name, tag)
+            out_dir = os.path.join(folder, method, name, tag)
             os.makedirs(out_dir, exist_ok=True)
 
             fig, ax = plt.subplots(figsize=(7, 4.5))

@@ -133,4 +133,4 @@ def run_sweep(networks, n_samples=1000, csv_path='sweep_results.csv'):
 
 
 if __name__ == '__main__':
-    run_sweep(['braess', 'double_junction_braess', 'triple_junction'], csv_path='results.csv')
+    run_sweep(['braess'], csv_path='results.csv', n_samples=4)#, 'double_junction_braess', 'triple_junction']

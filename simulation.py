@@ -77,6 +77,32 @@ def naive_delay_vector(num_edges, junctions, junction_totals):
 
 
 # ---------------------------------------------------------------------------
+# Continuous simplex projection helpers
+# ---------------------------------------------------------------------------
+
+def _project_to_simplex(v, total):
+    """Project vector v onto {x >= 0, sum(x) = total} (Duchi et al. 2008)."""
+    n = len(v)
+    if n == 1:
+        return np.array([total])
+    u = np.sort(v)[::-1]
+    cssv = np.cumsum(u)
+    rho = np.nonzero(u > (cssv - total) / np.arange(1, n + 1))[0][-1]
+    theta = (cssv[rho] - total) / (rho + 1)
+    return np.maximum(v - theta, 0.0)
+
+
+def _project_delays(delays, junction_totals, junctions, num_edges):
+    """Project delay vector onto the product simplex (one per junction)."""
+    projected = np.zeros(num_edges)
+    for j, edge_indices in junctions.items():
+        projected[edge_indices] = _project_to_simplex(
+            delays[edge_indices], junction_totals[j]
+        )
+    return projected
+
+
+# ---------------------------------------------------------------------------
 # TLC grid search
 # ---------------------------------------------------------------------------
 
@@ -121,6 +147,144 @@ def tlc_grid_search(network, cost_functions, junction_totals, demand, config):
 
 
 # ---------------------------------------------------------------------------
+# Gradient projection policy search
+# ---------------------------------------------------------------------------
+
+def _compute_numerical_gradient(network, cost_functions, junctions,
+                                 delays, demand, sc0, config):
+    """Forward finite-difference gradient of SC(WE(d)) at junction edges.
+
+    sc0 is the pre-computed SC at the current delays, reused as the base
+    value to save one solver call.
+    """
+    eps = config['policy_search_fd_eps']
+    grad = np.zeros(len(delays))
+    for j, edge_indices in junctions.items():
+        for e in edge_indices:
+            d_plus = delays.copy()
+            d_plus[e] += eps
+            _, _, sc_plus = solve_wardrop_equilibrium(
+                network, cost_functions, d_plus, demand
+            )
+            grad[e] = (sc_plus - sc0) / eps
+    return grad
+
+
+def tlc_gradient_search(network, cost_functions, junction_totals, demand, config):
+    """Gradient projection policy search over the continuous delay simplex.
+
+    Runs n_restarts independent runs from random starting points (each a
+    fresh Dirichlet split of the junction budgets). Within each run, takes
+    up to max_iter gradient-projection steps. Returns the lowest Wardrop
+    social cost found across all restarts and iterations.
+
+    Cost per restart: 1 + max_iter * (|junction_edges| + 1) WE solves.
+    """
+    junctions = network['junctions']
+    num_edges = len(network['edges'])
+    max_iter   = config['policy_search_max_iter']
+    n_restarts = config['policy_search_n_restarts']
+    eta        = config['policy_search_step_size']
+
+    best_sc = float('inf')
+
+    for _ in range(n_restarts):
+        d = naive_delay_vector(num_edges, junctions, junction_totals)
+        _, _, sc = solve_wardrop_equilibrium(network, cost_functions, d, demand)
+        if sc < best_sc:
+            best_sc = sc
+
+        for _t in range(max_iter):
+            grad = _compute_numerical_gradient(
+                network, cost_functions, junctions, d, demand, sc, config
+            )
+            d_new = _project_delays(d - eta * grad, junction_totals, junctions, num_edges)
+            _, _, sc_new = solve_wardrop_equilibrium(
+                network, cost_functions, d_new, demand
+            )
+            d = d_new
+            sc = sc_new
+            if sc < best_sc:
+                best_sc = sc
+
+    return best_sc
+
+
+# ---------------------------------------------------------------------------
+# FKM (Flaxman-Kalai-McMahan) bandit policy search
+# ---------------------------------------------------------------------------
+
+def tlc_fkm_search(network, cost_functions, junction_totals, demand, config):
+    """FKM one-point bandit policy search over the continuous delay simplex.
+
+    At each iteration a single random direction u is sampled from the unit
+    sphere in the tangent space of the product simplex (zero-sum per
+    junction), the objective is evaluated at the perturbed point d + delta*u,
+    and the one-point gradient estimate (dim/delta) * SC * u is used for the
+    gradient step. Only 2 WE solves are needed per iteration (one for the
+    perturbed point, one for the updated point).
+
+    Cost per restart: 1 + max_iter * 2 WE solves.
+    """
+    junctions = network['junctions']
+    num_edges = len(network['edges'])
+    max_iter   = config['policy_search_max_iter']
+    n_restarts = config['policy_search_n_restarts']
+    eta        = config['policy_search_step_size']
+    delta      = config['fkm_delta']
+
+    # Degrees of freedom = sum_j (|I(j)| - 1)
+    dim = sum(len(edges) - 1 for edges in junctions.values())
+    if dim == 0:
+        # No degrees of freedom: single-edge junctions only, return naive cost
+        d = naive_delay_vector(num_edges, junctions, junction_totals)
+        _, _, sc = solve_wardrop_equilibrium(network, cost_functions, d, demand)
+        return sc
+
+    best_sc = float('inf')
+
+    for _ in range(n_restarts):
+        d = naive_delay_vector(num_edges, junctions, junction_totals)
+        _, _, sc = solve_wardrop_equilibrium(network, cost_functions, d, demand)
+        if sc < best_sc:
+            best_sc = sc
+
+        for _t in range(max_iter):
+            # Sample u from the unit sphere in the tangent space of D:
+            # normal noise, then subtract per-junction mean (preserves budget sums)
+            u = np.zeros(num_edges)
+            for j, edge_indices in junctions.items():
+                raw = np.random.randn(len(edge_indices))
+                raw -= raw.mean()
+                u[edge_indices] = raw
+            norm = np.linalg.norm(u)
+            if norm < 1e-12:
+                continue
+            u /= norm
+
+            # Perturb and project onto continuous feasible set
+            d_perturbed = _project_delays(
+                d + delta * u, junction_totals, junctions, num_edges
+            )
+
+            # One-point gradient estimate (single WE solve)
+            _, _, sc_perturbed = solve_wardrop_equilibrium(
+                network, cost_functions, d_perturbed, demand
+            )
+            g_hat = (dim / delta) * sc_perturbed * u
+
+            # Gradient step and project back onto D
+            d = _project_delays(
+                d - eta * g_hat, junction_totals, junctions, num_edges
+            )
+            _, _, sc = solve_wardrop_equilibrium(network, cost_functions, d, demand)
+            if sc < best_sc:
+                best_sc = sc
+
+    return best_sc
+
+
+# ---------------------------------------------------------------------------
 # Single sample with filtering
 # ---------------------------------------------------------------------------
 
@@ -143,19 +307,36 @@ def _single_sample(network, config):
     junction_totals = sample_junction_delays(network, config)
     naive_delays = naive_delay_vector(num_edges, junctions, junction_totals)
 
-    # Compute SO and Wardrop equilibrium for naive delays
-    _, _, so_naive = solve_social_optimum(network, cost_functions, naive_delays, demand)
+    # Compute SO baseline and Wardrop equilibrium
+    so_mode = config.get('so_baseline', 'no_delay')
+    if so_mode == 'no_delay':
+        zero_delays = np.zeros(num_edges)
+        _, _, so = solve_social_optimum(network, cost_functions, zero_delays, demand)
+    else:  # 'naive'
+        _, _, so = solve_social_optimum(network, cost_functions, naive_delays, demand)
     _, _, sc_wardrop_naive = solve_wardrop_equilibrium(network, cost_functions, naive_delays, demand)
 
-    if so_naive < 1e-12:
+    if so < 1e-12:
         return None
 
-    passed = so_naive <= (1 - threshold) * sc_wardrop_naive
+    if so_mode == 'no_delay':
+        passed = True  # no filtering when SO uses zero delays
+    else:
+        passed = so <= (1 - threshold) * sc_wardrop_naive
 
-    # TLC grid search for best Wardrop social cost
-    sc_min_tlc = tlc_grid_search(network, cost_functions, junction_totals, demand, config)
+    # TLC policy search for best Wardrop social cost
+    method = config.get('policy_search_method', 'brute_force')
+    if method == 'brute_force':
+        sc_min_tlc = tlc_grid_search(network, cost_functions, junction_totals, demand, config)
+    elif method == 'gradient':
+        sc_min_tlc = tlc_gradient_search(network, cost_functions, junction_totals, demand, config)
+    elif method == 'fkm':
+        sc_min_tlc = tlc_fkm_search(network, cost_functions, junction_totals, demand, config)
+    else:
+        raise ValueError(f"Unknown policy_search_method: {method!r}. "
+                         f"Choose 'brute_force', 'gradient', or 'fkm'.")
 
-    return sc_min_tlc / so_naive, passed
+    return sc_min_tlc / so, passed
 
 
 def _process_chunk(network, config, chunk_size, seed):
@@ -171,6 +352,96 @@ def _process_chunk(network, config, chunk_size, seed):
             if passed:
                 filtered.append(ratio)
     return filtered, all_ratios
+
+
+# ---------------------------------------------------------------------------
+# Scenario pre-sampling (for fair cross-method comparison)
+# ---------------------------------------------------------------------------
+
+def sample_scenarios(network, config, N, seed):
+    """Draw N independent scenarios with a fixed seed (no policy search).
+
+    Each entry in the returned list is either a dict (valid scenario) or
+    None (degenerate -- so < 1e-12).  Storing scenarios separately
+    lets every method configuration run on identical problem instances.
+
+    Dict keys: cost_functions, demand, junction_totals, naive_delays,
+               so, sc_wardrop_naive, passed.
+    """
+    np.random.seed(seed)
+    junctions           = network['junctions']
+    num_edges           = len(network['edges'])
+    threshold           = config['filter_threshold']
+    zero_freeflow_edges = network.get('zero_freeflow_edges', set())
+
+    scenarios = []
+    for _ in range(N):
+        cost_functions  = sample_cost_functions(num_edges, config, zero_freeflow_edges)
+        demand          = np.random.uniform(*config['demand_range'])
+        junction_totals = sample_junction_delays(network, config)
+        naive_delays    = naive_delay_vector(num_edges, junctions, junction_totals)
+
+        so_mode = config.get('so_baseline', 'no_delay')
+        if so_mode == 'no_delay':
+            zero_delays = np.zeros(num_edges)
+            _, _, so = solve_social_optimum(
+                network, cost_functions, zero_delays, demand)
+        else:  # 'naive'
+            _, _, so = solve_social_optimum(
+                network, cost_functions, naive_delays, demand)
+        _, _, sc_wardrop_naive = solve_wardrop_equilibrium(
+            network, cost_functions, naive_delays, demand)
+
+        if so < 1e-12:
+            scenarios.append(None)
+            continue
+
+        if so_mode == 'no_delay':
+            passed = True
+        else:
+            passed = so <= (1 - threshold) * sc_wardrop_naive
+        scenarios.append({
+            'cost_functions':   cost_functions,
+            'demand':           demand,
+            'junction_totals':  junction_totals,
+            'naive_delays':     naive_delays,
+            'so':               so,
+            'sc_wardrop_naive': sc_wardrop_naive,
+            'passed':           passed,
+        })
+    return scenarios
+
+
+def run_method_on_scenario(scenario, network, config, method_seed):
+    """Run the configured policy search on one pre-sampled scenario.
+
+    method_seed seeds all method-specific randomness (restart Dirichlet
+    draws, FKM random directions) independently of scenario sampling.
+    Returns (ratio, passed) where ratio = SC_min_TLC / SO,
+    or None for degenerate scenarios.
+    """
+    if scenario is None:
+        return None
+
+    np.random.seed(method_seed)
+
+    cost_functions  = scenario['cost_functions']
+    demand          = scenario['demand']
+    junction_totals = scenario['junction_totals']
+    so              = scenario['so']
+    passed          = scenario['passed']
+
+    method = config.get('policy_search_method', 'brute_force')
+    if method == 'brute_force':
+        sc_min = tlc_grid_search(network, cost_functions, junction_totals, demand, config)
+    elif method == 'gradient':
+        sc_min = tlc_gradient_search(network, cost_functions, junction_totals, demand, config)
+    elif method == 'fkm':
+        sc_min = tlc_fkm_search(network, cost_functions, junction_totals, demand, config)
+    else:
+        raise ValueError(f"Unknown policy_search_method: {method!r}")
+
+    return sc_min / so, passed
 
 
 # ---------------------------------------------------------------------------
@@ -208,7 +479,11 @@ def run_simulation(config):
         print(f"Network: {net_name}")
         print(f"Cost fn: {config['cost_function_type']}")
         print(f"Samples: {N:,}  (chunks: {n_chunks})")
-        print(f"Filter:  SO_naive >= {config['filter_threshold']:.0%} better than WE_naive")
+        so_mode = config.get('so_baseline', 'no_delay')
+        if so_mode == 'no_delay':
+            print(f"SO base: no delays (filter disabled)")
+        else:
+            print(f"Filter:  SO_naive >= {config['filter_threshold']:.0%} better than WE_naive")
         print(f"{'='*55}")
 
         filtered_ratios = []

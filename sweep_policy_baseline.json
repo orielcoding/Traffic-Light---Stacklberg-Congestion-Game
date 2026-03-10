@@ -1,0 +1,73 @@
+{
+  "scenario_sampling": {
+    "scenario_seed": 1,
+    "n_scenarios": 5,
+    "n_configs_per_algo": 4,
+    "lhs_seed": 42,
+    "networks": [
+      "braess",
+      "double_junction_braess",
+      "triple_junction"
+    ],
+    "cost_function_type": "bpr",
+    "bpr_alpha": 0.15,
+    "bpr_beta": 4,
+    "delay_budget_range": [
+      30.0,
+      120.0
+    ],
+    "demand_range": [
+      1,
+      200
+    ],
+    "so_baseline": "no_delay",
+    "filter_threshold": 0.05
+  },
+  "gradient_ranges": {
+    "policy_search_step_size": [
+      "log",
+      1e-05,
+      0.01
+    ],
+    "policy_search_max_iter": [
+      "int",
+      50,
+      400
+    ],
+    "policy_search_n_restarts": [
+      "int",
+      1,
+      10
+    ],
+    "policy_search_fd_eps": [
+      "log",
+      1e-06,
+      0.01
+    ]
+  },
+  "fkm_ranges": {
+    "policy_search_step_size": [
+      "log",
+      1e-05,
+      0.01
+    ],
+    "policy_search_max_iter": [
+      "int",
+      50,
+      400
+    ],
+    "policy_search_n_restarts": [
+      "int",
+      1,
+      10
+    ],
+    "fkm_delta": [
+      "log",
+      0.1,
+      20.0
+    ]
+  },
+  "brute_force": {
+    "tlc_grid_step": 5
+  }
+}
