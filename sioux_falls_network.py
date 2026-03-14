@@ -95,18 +95,6 @@ CAPACITIES = [
 ]
 
 # ---------------------------------------------------------------------------
-# Convenience: dict mapping (init_node, term_node) -> {fft, capacity, alpha, beta}
-# ---------------------------------------------------------------------------
-EDGE_PARAMS = {}
-for _i, (_u, _v) in enumerate(EDGES):
-    EDGE_PARAMS[(_u, _v)] = {
-        "free_flow_time": FREE_FLOW_TIMES[_i],
-        "capacity": CAPACITIES[_i],
-        "alpha": ALPHA,
-        "beta": BETA,
-    }
-
-# ---------------------------------------------------------------------------
 # OD demand matrix: {(origin, dest): demand}
 # 528 non-zero OD pairs, total demand = 360,600
 # ---------------------------------------------------------------------------
@@ -333,30 +321,3 @@ INTERESTING_OD_PAIRS = {
                "All central nodes reachable.",
     },
 }
-
-# ---------------------------------------------------------------------------
-# Utility: build adjacency list
-# ---------------------------------------------------------------------------
-def build_adjacency():
-    """Return adjacency list as dict: node -> list of (neighbor, edge_index)."""
-    adj = {}
-    for i, (u, v) in enumerate(EDGES):
-        adj.setdefault(u, []).append((v, i))
-    return adj
-
-
-def bpr_cost(flow, edge_index):
-    """Compute BPR travel time for a given flow on edge edge_index."""
-    fft = FREE_FLOW_TIMES[edge_index]
-    cap = CAPACITIES[edge_index]
-    return fft * (1 + ALPHA * (flow / cap) ** BETA)
-
-
-if __name__ == "__main__":
-    print(f"Sioux Falls Network: {NUM_NODES} nodes, {NUM_EDGES} edges")
-    print(f"Non-zero OD pairs: {len(OD_DEMAND)}")
-    print(f"Total demand: {sum(OD_DEMAND.values()):.0f}")
-    print(f"\nInteresting OD pairs for simulation:")
-    for (o, d), info in INTERESTING_OD_PAIRS.items():
-        print(f"  ({o:2d} -> {d:2d})  demand={info['demand']:.0f}  "
-              f"shortest_fft={info['shortest_fft']}")
