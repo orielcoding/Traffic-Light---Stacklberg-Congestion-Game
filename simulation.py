@@ -59,18 +59,31 @@ def sample_demand(network, config):
     return np.random.uniform(lo, hi)
 
 
+def _lognormal_perturb(values, noise_sigma):
+    """Log-normal perturbation with floor at 30% of the original values.
+
+    For each value v, sample from LogNormal(ln(v), noise_sigma) so the
+    median equals v and the distribution stays positive.  Results are
+    floored at 0.3 * v to prevent degenerate near-zero draws.
+    """
+    values = np.asarray(values, dtype=float)
+    mu = np.log(np.maximum(values, 1e-30))
+    samples = np.exp(np.random.normal(mu, noise_sigma))
+    return np.maximum(samples, 0.7 * values)
+
+
 def real_cost_functions(network, noise_sigma=0.0):
     """Build BPR cost functions from real Sioux Falls parameters.
 
-    noise_sigma: relative std-dev for Gaussian noise (0 = deterministic).
+    noise_sigma: relative std-dev for log-normal noise (0 = deterministic).
     """
     rp = network['real_params']
     num_edges = len(network['edges'])
-    ffs  = rp['free_flow_times']
-    caps = rp['capacities']
+    ffs  = np.array(rp['free_flow_times'], dtype=float)
+    caps = np.array(rp['capacities'], dtype=float)
     if noise_sigma > 0:
-        ffs  = np.maximum(1e-6, np.random.normal(ffs, np.multiply(noise_sigma, ffs)))
-        caps = np.maximum(1e-6, np.random.normal(caps, np.multiply(noise_sigma, caps)))
+        ffs  = _lognormal_perturb(ffs, noise_sigma)
+        caps = _lognormal_perturb(caps, noise_sigma)
     return [BPRCost(ffs[e], caps[e], rp['alpha'], rp['beta'])
             for e in range(num_edges)]
 
@@ -78,18 +91,18 @@ def real_cost_functions(network, noise_sigma=0.0):
 def real_demand(network, noise_sigma=0.0):
     """Look up real OD demand from the Sioux Falls data.
 
-    noise_sigma: relative std-dev for Gaussian noise (0 = deterministic).
+    noise_sigma: relative std-dev for log-normal noise (0 = deterministic).
     """
     od_demand = network['real_params']['od_demand']
     if _is_multi_od(network):
         means = np.array([od_demand.get(tuple(od), 0.0)
                           for od in network['od_pairs']])
         if noise_sigma > 0:
-            means = np.maximum(1e-6, np.random.normal(means, noise_sigma * means))
+            means = _lognormal_perturb(means, noise_sigma)
         return means
     mean = od_demand.get(tuple(network['od_pair']), 0.0)
     if noise_sigma > 0:
-        mean = max(1e-6, np.random.normal(mean, noise_sigma * mean))
+        mean = float(_lognormal_perturb(np.array([mean]), noise_sigma)[0])
     return mean
 
 
@@ -176,6 +189,9 @@ def tlc_grid_search(network, cost_functions, junction_totals, demand, config):
     junctions = network['junctions']
     num_edges = len(network['edges'])
     junction_names = list(junctions.keys())
+    we_method = config.get('we_solver', 'path')
+    fw_tol = config.get('fw_tol', 1e-8)
+    fw_max_iter = config.get('fw_max_iter', 5000)
 
     n_steps = config.get('brute_force_n_steps')
     if n_steps is not None:
@@ -199,7 +215,10 @@ def tlc_grid_search(network, cost_functions, junction_totals, demand, config):
         splits = dict(zip(junction_names, combo))
         delays = _build_delay_vector(num_edges, junctions, splits)
         _, _, sc = solve_wardrop_equilibrium(network, cost_functions,
-                                             delays, demand)
+                                             delays, demand,
+                                             method=we_method,
+                                             fw_tol=fw_tol,
+                                             fw_max_iter=fw_max_iter)
         return sc
 
     if len(combos) == 1:
@@ -232,19 +251,26 @@ def tlc_fkm_search(network, cost_functions, junction_totals, demand, config):
     n_restarts = config['policy_search_n_restarts']
     eta        = config['policy_search_step_size']
     delta      = config['fkm_delta']
+    we_method  = config.get('we_solver', 'path')
+    fw_tol     = config.get('fw_tol', 1e-8)
+    fw_max_iter_cfg = config.get('fw_max_iter', 5000)
+
+    _fw = dict(fw_tol=fw_tol, fw_max_iter=fw_max_iter_cfg)
 
     dim = sum(len(edges) - 1 for edges in junctions.values())
     if dim == 0:
         d = naive_delay_vector(num_edges, junctions, junction_totals)
         _, _, sc = solve_wardrop_equilibrium(network, cost_functions,
-                                             d, demand)
+                                             d, demand, method=we_method,
+                                             **_fw)
         return sc
 
     best_sc = float('inf')
     for _ in range(n_restarts):
         d = naive_delay_vector(num_edges, junctions, junction_totals)
         _, _, sc = solve_wardrop_equilibrium(network, cost_functions,
-                                             d, demand)
+                                             d, demand, method=we_method,
+                                             **_fw)
         best_sc = min(best_sc, sc)
 
         for _ in range(max_iter):
@@ -255,13 +281,15 @@ def tlc_fkm_search(network, cost_functions, junction_totals, demand, config):
             d_perturbed = _project_delays(d + delta * u, junction_totals,
                                           junctions, num_edges)
             _, _, sc_perturbed = solve_wardrop_equilibrium(
-                network, cost_functions, d_perturbed, demand)
+                network, cost_functions, d_perturbed, demand,
+                method=we_method, **_fw)
 
             g_hat = (dim / delta) * sc_perturbed * u
             d = _project_delays(d - eta * g_hat, junction_totals,
                                 junctions, num_edges)
             _, _, sc = solve_wardrop_equilibrium(network, cost_functions,
-                                                 d, demand)
+                                                 d, demand,
+                                                 method=we_method, **_fw)
             best_sc = min(best_sc, sc)
 
     return best_sc
@@ -300,16 +328,24 @@ def _sample_one_scenario(network, config, zero_freeflow_edges):
                                                   zero_freeflow_edges))
     demand = (real_demand(network, real_noise) if use_real_demand
               else sample_demand(network, config))
+    demand = demand * config.get('demand_multiplier', 1.0)
     junction_totals = sample_junction_delays(network, config)
     naive_delays = naive_delay_vector(num_edges, junctions, junction_totals)
 
-    so_delays = np.zeros(num_edges)
-    _, _, so = solve_social_optimum(network, cost_functions, so_delays,
-                                     demand, method=so_method)
-    _, _, sc_wardrop_naive = solve_wardrop_equilibrium(
-        network, cost_functions, naive_delays, demand)
+    we_method = config.get('we_solver', 'path')
+    fw_tol = config.get('fw_tol', 1e-8)
+    fw_max_iter = config.get('fw_max_iter', 5000)
 
-    if so < 1e-12:
+    zero_delays = np.zeros(num_edges)
+    _, _, so = solve_social_optimum(network, cost_functions, zero_delays,
+                                     demand, method=so_method,
+                                     fw_tol=fw_tol, fw_max_iter=fw_max_iter)
+    _, _, sc_wardrop_naive = solve_wardrop_equilibrium(
+        network, cost_functions, naive_delays, demand, method=we_method,
+        fw_tol=fw_tol, fw_max_iter=fw_max_iter)
+
+    if (so < 1e-12 or not np.isfinite(so)
+            or not np.isfinite(sc_wardrop_naive)):
         return None
 
     return {

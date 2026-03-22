@@ -1,51 +1,61 @@
 {
+  "output_dir": "sweep_results",
+  "n_jobs": -1,
+
+  "networks": {
+    "small": ["braess", "double_junction_braess","triple_junction"],
+    "sioux_falls_single_od": [],
+    "sioux_falls_single_max_paths": 10,
+    "sioux_falls_single_max_path_length": 12,
+    "sioux_falls_multi_od": [],
+    "sioux_falls_multi_max_paths": 10,
+    "sioux_falls_multi_max_path_length": 12,
+    "sioux_falls_full": false
+  },
+
   "scenario_sampling": {
+    "n_scenarios": 100,
     "scenario_seed": 1,
-    "n_scenarios": 5,
-    "n_configs_per_algo": 4,
-    "lhs_seed": 42,
-    "networks": [
-      "braess",
-      "double_junction_braess",
-      "triple_junction"
-    ],
+    "n_configs": 4,
+    "lhs_seed": 42
+  },
+
+  "real_data": {
+    "use_real_costs": true,
+    "use_real_demand": true,
+    "real_noise_sigma": 0.0
+  },
+
+  "base_config": {
     "cost_function_type": "bpr",
     "bpr_alpha": 0.15,
     "bpr_beta": 4,
-    "delay_budget_range": [
-      30.0,
-      120.0
-    ],
-    "demand_range": [
-      20,
-      200
-    ],
-    "so_baseline": "no_delay",
-    "filter_threshold": 0.05
+    "bpr_free_flow_range": [0.0, 200.0],
+    "bpr_capacity_range": [10.0, 50.0],
+    "delay_budget_range": [30.0, 160.0],
+    "demand_range": [5, 50],
+    "so_solver": "path",
+    "we_solver": "path",
+    "brute_force_n_jobs": -1
   },
+
   "fkm_ranges": {
-    "policy_search_step_size": [
-      "log",
-      1e-05,
-      1e-3
-    ],
-    "policy_search_max_iter": [
-      "int",
-      50,
-      400
-    ],
-    "policy_search_n_restarts": [
-      "int",
-      1,
-      4
-    ],
-    "fkm_delta": [
-      "log",
-      0.1,
-      20.0
-    ]
+    "small": {
+      "fkm_eta_over_delta":       ["log", 1e-4, 0.1],
+      "policy_search_max_iter":   ["int", 50,   450],
+      "policy_search_n_restarts": ["int", 1,    10],
+      "fkm_delta":                ["log", 0.1,  20.0]
+    },
+    "sioux": {
+      "fkm_eta_over_delta":       ["log", 1e-4, 0.1],
+      "policy_search_max_iter":   ["int", 20,   300],
+      "policy_search_n_restarts": ["int", 1,    3],
+      "fkm_delta":                ["log", 0.01, 10.0]
+    }
   },
+
   "brute_force": {
-    "tlc_grid_step": 5
+    "small": {"grid_step": 5,  "n_steps": null},
+    "sioux": {"grid_step": 20, "n_steps": 2}
   }
 }

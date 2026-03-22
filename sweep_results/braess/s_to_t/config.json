@@ -1,0 +1,52 @@
+{
+  "network": "braess",
+  "od_pair": "s_to_t",
+  "num_edges": 5,
+  "num_paths": 3,
+  "num_junctions": 1,
+  "junctions": {
+    "w": [
+      1,
+      2
+    ]
+  },
+  "scenario_seed": 1,
+  "n_scenarios": 20,
+  "n_configs_per_algo": 4,
+  "lhs_seed": 42,
+  "cost_function_type": "bpr",
+  "bpr_alpha": 0.15,
+  "bpr_beta": 4,
+  "delay_budget_range": [
+    20000.0,
+    22400.0
+  ],
+  "demand_range": [
+    5,
+    50
+  ],
+  "fkm_ranges": {
+    "fkm_eta_over_delta": [
+      "log",
+      0.0001,
+      0.1
+    ],
+    "policy_search_max_iter": [
+      "int",
+      50,
+      450
+    ],
+    "policy_search_n_restarts": [
+      "int",
+      1,
+      10
+    ],
+    "fkm_delta": [
+      "log",
+      0.1,
+      20.0
+    ]
+  },
+  "brute_force_step": 5,
+  "brute_force_n_steps": null
+}

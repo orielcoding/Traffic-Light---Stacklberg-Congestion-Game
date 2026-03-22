@@ -36,7 +36,7 @@ def _get_incidence(network):
 
 
 def _is_multi_od(network):
-    return 'od_path_ranges' in network
+    return 'od_pairs' in network
 
 
 def _build_constraints_and_f0(network, demand, num_paths):
@@ -255,12 +255,11 @@ def _build_edge_flow_constraints(B, nodes, node_to_idx, network,
     return A_eq, b_eq, x0, n_vars
 
 
-def _solve_so_edge_flow_bpr(network, cost_functions, delays, demand):
-    """SO solver in edge-flow space for BPR costs, using trust-constr.
+def _solve_edge_flow_bpr(network, cost_functions, delays, demand, mode):
+    """Edge-flow solver for BPR costs using trust-constr with analytical Hessian.
 
-    Uses trust-constr instead of SLSQP for robust convergence on convex
-    problems (SLSQP can get stuck near zero-flow edges where BPR gradient
-    is flat).
+    mode: 'social' (x * c(x)) or 'wardrop' (Beckmann integral).
+    Hessian diagonals are clipped to 1e15 to prevent overflow when flows >> capacity.
     """
     from scipy.optimize import LinearConstraint, Bounds
 
@@ -274,8 +273,8 @@ def _solve_so_edge_flow_bpr(network, cost_functions, delays, demand):
     beta  = cost_functions[0].beta
     d     = np.asarray(delays, dtype=float)
 
-    # Helper: compute (x/cap)^beta in a numerically stable way
-    # (avoids x^beta / cap^beta which overflows when cap is small).
+    _HESS_CLIP = 1e15
+
     def _xcap_beta(x):
         return np.power(x / cap, beta)
 
@@ -285,44 +284,90 @@ def _solve_so_edge_flow_bpr(network, cost_functions, delays, demand):
     A_eq, b_eq, x0, n_vars = _build_edge_flow_constraints(
         B, nodes, node_to_idx, network, demand, num_edges)
 
-    if multi_od:
-        def objective(x_flat):
-            x_total = np.zeros(num_edges)
-            for k in range(K):
-                x_total += x_flat[k*num_edges:(k+1)*num_edges]
-            c = ff * (1.0 + alpha * _xcap_beta(x_total)) + d
-            return float(np.sum(x_total * c))
+    # --- Build objective, gradient, and Hessian per mode ---
+    if mode == 'wardrop':
+        coeff = ff * alpha / (beta + 1)
 
-        def gradient(x_flat):
-            x_total = np.zeros(num_edges)
-            for k in range(K):
-                x_total += x_flat[k*num_edges:(k+1)*num_edges]
-            mc = ff * (1.0 + alpha * (1.0 + beta) * _xcap_beta(x_total)) + d
-            return np.tile(mc, K)
+        if multi_od:
+            def objective(x_flat):
+                x_total = np.zeros(num_edges)
+                for k in range(K):
+                    x_total += x_flat[k*num_edges:(k+1)*num_edges]
+                xcb = _xcap_beta(x_total)
+                return float(np.sum(ff * x_total + coeff * xcb * x_total + d * x_total))
 
-        def hessian(x_flat):
-            from scipy.sparse import diags, block_diag
-            x_total = np.zeros(num_edges)
-            for k in range(K):
-                x_total += x_flat[k*num_edges:(k+1)*num_edges]
-            # d²/dx² [x·c(x)] = ff·α·β·(β+1)·(x/cap)^(β-1) / cap
-            r = np.maximum(x_total, 1e-30) / cap
-            h_diag = ff * alpha * beta * (1.0 + beta) * np.power(r, beta - 1) / cap
-            H_block = diags(h_diag)
-            return block_diag([H_block] * K)
-    else:
-        def objective(x):
-            c = ff * (1.0 + alpha * _xcap_beta(x)) + d
-            return float(np.sum(x * c))
+            def gradient(x_flat):
+                x_total = np.zeros(num_edges)
+                for k in range(K):
+                    x_total += x_flat[k*num_edges:(k+1)*num_edges]
+                c = ff * (1.0 + alpha * _xcap_beta(x_total)) + d
+                return np.tile(c, K)
 
-        def gradient(x):
-            return ff * (1.0 + alpha * (1.0 + beta) * _xcap_beta(x)) + d
+            def hessian(x_flat):
+                from scipy.sparse import diags, block_diag
+                x_total = np.zeros(num_edges)
+                for k in range(K):
+                    x_total += x_flat[k*num_edges:(k+1)*num_edges]
+                r = np.maximum(x_total, 1e-30) / cap
+                h_diag = ff * alpha * beta * np.power(r, beta - 1) / cap
+                np.clip(h_diag, 0, _HESS_CLIP, out=h_diag)
+                H_block = diags(h_diag)
+                return block_diag([H_block] * K)
+        else:
+            def objective(x):
+                xcb = _xcap_beta(x)
+                return float(np.sum(ff * x + coeff * xcb * x + d * x))
 
-        def hessian(x):
-            from scipy.sparse import diags
-            r = np.maximum(x, 1e-30) / cap
-            h_diag = ff * alpha * beta * (1.0 + beta) * np.power(r, beta - 1) / cap
-            return diags(h_diag)
+            def gradient(x):
+                return ff * (1.0 + alpha * _xcap_beta(x)) + d
+
+            def hessian(x):
+                from scipy.sparse import diags
+                r = np.maximum(x, 1e-30) / cap
+                h_diag = ff * alpha * beta * np.power(r, beta - 1) / cap
+                np.clip(h_diag, 0, _HESS_CLIP, out=h_diag)
+                return diags(h_diag)
+
+    else:  # social optimum
+        if multi_od:
+            def objective(x_flat):
+                x_total = np.zeros(num_edges)
+                for k in range(K):
+                    x_total += x_flat[k*num_edges:(k+1)*num_edges]
+                c = ff * (1.0 + alpha * _xcap_beta(x_total)) + d
+                return float(np.sum(x_total * c))
+
+            def gradient(x_flat):
+                x_total = np.zeros(num_edges)
+                for k in range(K):
+                    x_total += x_flat[k*num_edges:(k+1)*num_edges]
+                mc = ff * (1.0 + alpha * (1.0 + beta) * _xcap_beta(x_total)) + d
+                return np.tile(mc, K)
+
+            def hessian(x_flat):
+                from scipy.sparse import diags, block_diag
+                x_total = np.zeros(num_edges)
+                for k in range(K):
+                    x_total += x_flat[k*num_edges:(k+1)*num_edges]
+                r = np.maximum(x_total, 1e-30) / cap
+                h_diag = ff * alpha * beta * (1.0 + beta) * np.power(r, beta - 1) / cap
+                np.clip(h_diag, 0, _HESS_CLIP, out=h_diag)
+                H_block = diags(h_diag)
+                return block_diag([H_block] * K)
+        else:
+            def objective(x):
+                c = ff * (1.0 + alpha * _xcap_beta(x)) + d
+                return float(np.sum(x * c))
+
+            def gradient(x):
+                return ff * (1.0 + alpha * (1.0 + beta) * _xcap_beta(x)) + d
+
+            def hessian(x):
+                from scipy.sparse import diags
+                r = np.maximum(x, 1e-30) / cap
+                h_diag = ff * alpha * beta * (1.0 + beta) * np.power(r, beta - 1) / cap
+                np.clip(h_diag, 0, _HESS_CLIP, out=h_diag)
+                return diags(h_diag)
 
     lc = LinearConstraint(A_eq, b_eq, b_eq)
     bds = Bounds(lb=0, ub=np.inf)
@@ -344,8 +389,11 @@ def _solve_so_edge_flow_bpr(network, cost_functions, delays, demand):
     return None, x_total, social_cost
 
 
-def _solve_so_edge_flow_generic(network, cost_functions, delays, demand):
-    """SO solver in edge-flow space for generic cost functions, using trust-constr."""
+def _solve_edge_flow_generic(network, cost_functions, delays, demand, mode):
+    """Edge-flow solver for generic cost functions, using trust-constr.
+
+    mode: 'social' (x * c(x)) or 'wardrop' (integral of c).
+    """
     from scipy.optimize import LinearConstraint, Bounds
 
     edges = network['edges']
@@ -358,21 +406,25 @@ def _solve_so_edge_flow_generic(network, cost_functions, delays, demand):
     A_eq, b_eq, x0, n_vars = _build_edge_flow_constraints(
         B, nodes, node_to_idx, network, demand, num_edges)
 
+    if mode == 'wardrop':
+        obj_fn = lambda cf, x, d: cf.integral(x, d)
+    else:
+        obj_fn = lambda cf, x, d: cf.social_cost_term(x, d)
+
     if multi_od:
         def objective(x_flat):
             x_total = np.zeros(num_edges)
             for k in range(K):
                 x_total += x_flat[k*num_edges:(k+1)*num_edges]
-            return sum(cf.social_cost_term(x_total[e], delays[e])
+            return sum(obj_fn(cf, x_total[e], delays[e])
                        for e, cf in enumerate(cost_functions))
     else:
         def objective(x):
-            return sum(cf.social_cost_term(x[e], delays[e])
+            return sum(obj_fn(cf, x[e], delays[e])
                        for e, cf in enumerate(cost_functions))
 
     lc = LinearConstraint(A_eq, b_eq, b_eq)
     bds = Bounds(lb=0, ub=np.inf)
-
     result = minimize(objective, x0, method='trust-constr',
                       bounds=bds, constraints=[lc],
                       options={'gtol': 1e-12, 'maxiter': 1000})
@@ -390,6 +442,155 @@ def _solve_so_edge_flow_generic(network, cost_functions, delays, demand):
 
 
 # ---------------------------------------------------------------------------
+# Frank-Wolfe solver (scalable — no path enumeration)
+# ---------------------------------------------------------------------------
+
+def _build_adjacency(network):
+    """Build adjacency list {node -> [(neighbor, edge_index)]}. Cached."""
+    if '_adjacency' in network:
+        return network['_adjacency']
+    adj = {}
+    for e, (u, v) in enumerate(network['edges']):
+        adj.setdefault(u, []).append((v, e))
+    network['_adjacency'] = adj
+    return adj
+
+
+def _dijkstra_aon(adj, edges, origin, dest_demands, edge_weights):
+    """Dijkstra from origin; assign demand along shortest paths to each dest.
+
+    dest_demands: list of (destination, demand_value).
+    Returns edge flow contributions (dense array, shape num_edges).
+    """
+    import heapq
+
+    num_edges = len(edges)
+    dist = {origin: 0.0}
+    pred_edge = {}  # node -> edge index used to reach it
+    pq = [(0.0, origin)]
+
+    while pq:
+        d_u, u = heapq.heappop(pq)
+        if d_u > dist.get(u, float('inf')):
+            continue
+        for v, e_idx in adj.get(u, []):
+            d_v = d_u + edge_weights[e_idx]
+            if d_v < dist.get(v, float('inf')):
+                dist[v] = d_v
+                pred_edge[v] = e_idx
+                heapq.heappush(pq, (d_v, v))
+
+    # Trace back shortest paths and assign demand
+    flows = np.zeros(num_edges)
+    for dest, dem in dest_demands:
+        if dest not in pred_edge and dest != origin:
+            continue
+        node = dest
+        while node != origin:
+            e_idx = pred_edge[node]
+            flows[e_idx] += dem
+            node = edges[e_idx][0]  # predecessor node
+    return flows
+
+
+def _all_or_nothing(adj, edges, origin_groups, edge_weights):
+    """All-or-nothing assignment: Dijkstra per origin, return aggregate edge flows.
+
+    origin_groups: {origin -> [(dest, demand), ...]}.
+    """
+    num_edges = len(edges)
+    total_flows = np.zeros(num_edges)
+    for origin, dest_demands in origin_groups.items():
+        total_flows += _dijkstra_aon(adj, edges, origin, dest_demands,
+                                     edge_weights)
+    return total_flows
+
+
+def _solve_frank_wolfe(network, cost_functions, delays, demand, mode,
+                       tol=1e-8, max_iter=5000):
+    """Frank-Wolfe solver for SO or WE. Scales to any number of OD pairs.
+
+    mode: 'social' (marginal costs) or 'wardrop' (edge costs).
+    Returns (None, edge_flows, social_cost).
+    """
+    from scipy.optimize import minimize_scalar
+    from collections import defaultdict
+
+    edges = network['edges']
+    num_edges = len(edges)
+    adj = _build_adjacency(network)
+
+    # Extract BPR parameters
+    ff = np.array([cf.free_flow for cf in cost_functions])
+    cap = np.array([cf.capacity for cf in cost_functions])
+    alpha = cost_functions[0].alpha
+    beta = cost_functions[0].beta
+    d = np.asarray(delays, dtype=float)
+
+    # Build origin groups
+    origin_groups = defaultdict(list)
+    if _is_multi_od(network):
+        od_pairs = network['od_pairs']
+        demands = np.asarray(demand)
+        for k, (o, t) in enumerate(od_pairs):
+            origin_groups[o].append((t, demands[k]))
+    else:
+        od = network['od_pair']
+        origin_groups[od[0]].append((od[1], float(demand)))
+
+    def _costs(x):
+        """Edge costs c_e(x_e)."""
+        return ff * (1.0 + alpha * np.power(x / cap, beta)) + d
+
+    def _marginal_costs(x):
+        """Marginal costs mc_e(x_e) = c_e + x_e * c_e'."""
+        return ff * (1.0 + alpha * (1.0 + beta) * np.power(x / cap, beta)) + d
+
+    def _weights(x):
+        return _marginal_costs(x) if mode == 'social' else _costs(x)
+
+    def _beckmann(x):
+        """Beckmann objective for line search (WE mode)."""
+        xcb = np.power(x / cap, beta)
+        return float(np.sum(ff * x + ff * alpha / (beta + 1) * xcb * x + d * x))
+
+    def _social_cost(x):
+        return float(np.sum(x * _costs(x)))
+
+    # Initialize: all-or-nothing at free-flow costs
+    w0 = ff + d  # free-flow + delay
+    x = _all_or_nothing(adj, edges, origin_groups, w0)
+
+    for _ in range(max_iter):
+        w = _weights(x)
+        y = _all_or_nothing(adj, edges, origin_groups, w)
+
+        # Relative gap
+        gap_num = float(np.dot(w, x - y))
+        gap_den = max(float(np.dot(w, x)), 1e-30)
+        if gap_num / gap_den < tol:
+            break
+
+        # Line search
+        if mode == 'social':
+            def phi(a):
+                z = (1.0 - a) * x + a * y
+                return _social_cost(z)
+        else:
+            def phi(a):
+                z = (1.0 - a) * x + a * y
+                return _beckmann(z)
+
+        res = minimize_scalar(phi, bounds=(0.0, 1.0), method='bounded')
+        step = res.x
+
+        x = (1.0 - step) * x + step * y
+
+    social_cost = _social_cost(x)
+    return None, x, social_cost
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -398,18 +599,23 @@ def _is_all_bpr(cost_functions):
 
 
 def solve_social_optimum(network, cost_functions, delays, demand,
-                         method='path'):
+                         method='path', fw_tol=1e-8, fw_max_iter=5000):
     """Minimize total social cost: sum_e x_e * c_e(x_e).
 
-    method: 'path' (default, path-flow formulation) or 'edge' (edge-flow
-            formulation — eliminates path degeneracy, see so_solver_formulation.md).
+    method: 'path' (path-flow SLSQP), 'edge' (edge-flow trust-constr),
+            or 'frank_wolfe' (Dijkstra-based, scales to any OD count).
+    fw_tol, fw_max_iter: Frank-Wolfe convergence parameters (only used
+        when method='frank_wolfe').
     """
+    if method == 'frank_wolfe':
+        return _solve_frank_wolfe(network, cost_functions, delays, demand,
+                                  'social', tol=fw_tol, max_iter=fw_max_iter)
     if method == 'edge':
         if _is_all_bpr(cost_functions):
-            return _solve_so_edge_flow_bpr(
-                network, cost_functions, delays, demand)
-        return _solve_so_edge_flow_generic(
-            network, cost_functions, delays, demand)
+            return _solve_edge_flow_bpr(
+                network, cost_functions, delays, demand, 'social')
+        return _solve_edge_flow_generic(
+            network, cost_functions, delays, demand, 'social')
     # Default: path-flow formulation
     if _is_all_bpr(cost_functions):
         return _solve_bpr(network, cost_functions, delays, demand, 'social')
@@ -417,8 +623,25 @@ def solve_social_optimum(network, cost_functions, delays, demand,
                           lambda cf, x, d: cf.social_cost_term(x, d))
 
 
-def solve_wardrop_equilibrium(network, cost_functions, delays, demand):
-    """Wardrop equilibrium via Beckmann formulation."""
+def solve_wardrop_equilibrium(network, cost_functions, delays, demand,
+                              method='path', fw_tol=1e-8, fw_max_iter=5000):
+    """Wardrop equilibrium via Beckmann formulation.
+
+    method: 'path' (path-flow SLSQP), 'edge' (edge-flow trust-constr),
+            or 'frank_wolfe' (Dijkstra-based).
+    fw_tol, fw_max_iter: Frank-Wolfe convergence parameters (only used
+        when method='frank_wolfe').
+    """
+    if method == 'frank_wolfe':
+        return _solve_frank_wolfe(network, cost_functions, delays, demand,
+                                  'wardrop', tol=fw_tol, max_iter=fw_max_iter)
+    if method == 'edge':
+        if _is_all_bpr(cost_functions):
+            return _solve_edge_flow_bpr(
+                network, cost_functions, delays, demand, 'wardrop')
+        return _solve_edge_flow_generic(
+            network, cost_functions, delays, demand, 'wardrop')
+    # Default: path-flow formulation
     if _is_all_bpr(cost_functions):
         return _solve_bpr(network, cost_functions, delays, demand, 'wardrop')
     return _solve_generic(network, cost_functions, delays, demand,

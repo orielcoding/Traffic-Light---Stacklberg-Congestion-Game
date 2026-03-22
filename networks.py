@@ -207,6 +207,32 @@ def sioux_falls_multi_od(od_pairs, max_paths=20, max_path_length=10):
     }
 
 
+def sioux_falls_full_network():
+    """Build full Sioux Falls network (528 OD pairs) for Frank-Wolfe solver.
+
+    No path enumeration — uses Dijkstra-based shortest paths at solve time.
+    """
+    from sioux_falls_network import EDGES, OD_DEMAND
+
+    edges = list(EDGES)
+    nodes = list(range(1, 25))
+    junctions = _compute_junctions(nodes, edges)
+    od_pairs = list(OD_DEMAND.keys())
+
+    print(f'sioux_falls_full: {len(od_pairs)} OD pairs, '
+          f'{len(junctions)} junctions, {len(edges)} edges')
+
+    return {
+        'name': 'sioux_falls_full',
+        'nodes': nodes,
+        'edges': edges,
+        'junctions': junctions,
+        'zero_freeflow_edges': _compute_zero_freeflow_edges(edges, junctions),
+        'od_pairs': od_pairs,
+        'real_params': _load_sioux_falls_real_params(),
+    }
+
+
 def get_network(name, **kwargs):
     builders = {
         'pigou': pigou_network,
@@ -214,6 +240,7 @@ def get_network(name, **kwargs):
         'double_junction_braess': double_junction_braess,
         'triple_junction': triple_junction,
         'sioux_falls': sioux_falls_network,
+        'sioux_falls_full': sioux_falls_full_network,
     }
     if name not in builders:
         raise ValueError(f"Unknown network: {name}. Available: {list(builders)}")

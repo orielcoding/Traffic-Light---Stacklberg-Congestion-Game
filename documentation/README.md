@@ -43,12 +43,19 @@ See [cost_functions.md](cost_functions.md) for mathematical details.
 
 ## Solvers
 
-- **Social Optimum**: Minimizes total social cost `sum_e x_e * c_e(x_e)`. Two formulations:
-  - `so_solver = 'path'`: Path-flow variables with SLSQP. Fast on small networks.
-  - `so_solver = 'edge'`: Edge-flow variables with trust-constr. No path degeneracy.
-- **Wardrop Equilibrium**: Beckmann formulation via SLSQP.
+Both SO and WE are convex optimization problems solved through the same three formulation+algorithm combinations. The choice of formulation (decision variables) and algorithm (optimizer) are orthogonal:
 
-See [so_solver_formulation.md](so_solver_formulation.md) for the full mathematical derivation.
+| Config value | Formulation | Algorithm | Best for |
+|-------------|-------------|-----------|----------|
+| `'path'` | Path-flow ($f_p$) | SLSQP | Small networks ($P < 20$) |
+| `'edge'` | Edge-flow ($x_e$) | trust-constr + Hessian | Medium networks ($K < 10$) |
+| `'frank_wolfe'` | Implicit (aggregate) | Frank-Wolfe (Dijkstra) | Large networks ($K$ up to hundreds) |
+
+- **Path-flow + SLSQP**: fast but fails when paths overlap (rank-deficient Hessian causes premature convergence).
+- **Edge-flow + trust-constr**: no degeneracy; analytical Hessian clipped at $10^{15}$ to prevent overflow when flows >> capacity.
+- **Frank-Wolfe**: no path enumeration; $O(1/k)$ convergence but scales linearly in number of origins.
+
+See [so_solver_formulation.md](so_solver_formulation.md) for the full architecture and mathematical derivation.
 
 ## Policy Search Methods
 

@@ -37,31 +37,7 @@ $Z(f)$ is convex because each $\int_0^{x_e} c_e(t)\,dt$ is convex in $x_e$ (sinc
 
 The Beckmann objective is **strictly convex in edge flows** $x$ (since $c_e$ is strictly increasing). Therefore the equilibrium edge flows $x^*$ are unique. However, the path flows $f^*$ may not be unique when paths overlap (multiple path-flow decompositions can yield the same edge flows).
 
-## Implementation
-
-### Path-Flow Solver (`solvers.py: _solve_bpr`, `_solve_generic`)
-
-**Variables**: Path flows $f_p \geq 0$.
-
-**Objective** (vectorized for BPR):
-
-$$Z(f) = \sum_e \left[ t_e^0 \cdot x_e + \frac{t_e^0 \cdot \alpha}{\text{cap}_e^\beta \cdot (\beta+1)} \cdot x_e^{\beta+1} + d_e \cdot x_e \right]$$
-
-where $x = A \cdot f$ and $A$ is the path-edge incidence matrix.
-
-**Gradient** (analytical for BPR):
-
-$$\nabla_f Z = A^\top \cdot c(x)$$
-
-where $c(x)_e = t_e^0 (1 + \alpha (x_e/\text{cap}_e)^\beta) + d_e$ is the vector of edge costs.
-
-**Solver**: SLSQP with analytical Jacobian.
-
-**Constraints**:
-- Single-OD: $\sum_p f_p = d$ (one linear equality)
-- Multi-OD: $\sum_{p \in P_k} f_p = d_k$ for each OD pair $k$
-
-### Social Cost Extraction
+## Social Cost Extraction
 
 The solver minimizes the Beckmann integral $Z(f)$, but we need the **social cost** $\text{SC} = \sum_e x_e \cdot c_e(x_e)$ for comparison with SO. After solving, we compute SC from the equilibrium edge flows:
 
@@ -93,4 +69,23 @@ $$\min \sum_e \int_0^{x_e} c_e(t)\,dt, \quad x_e = \sum_k x_e^k = \sum_k \sum_{p
 
 Each OD pair has its own flow conservation constraint. The cost functions depend on **total** edge flow (all commodities combined), so commodities interact through congestion.
 
-The path-flow solver handles this with per-OD equality constraints and a block-structured initial point.
+## SO vs WE: Same Formulations, Different Objectives
+
+Both SO and WE are solved using the same three formulation+algorithm combinations (see [so_solver_formulation.md](so_solver_formulation.md) for full details):
+
+| Config value | Formulation | Algorithm | Notes |
+|-------------|-------------|-----------|-------|
+| `'path'` | Path-flow ($f_p$) | SLSQP | Small networks only; degeneracy when paths overlap |
+| `'edge'` | Edge-flow ($x_e$) | trust-constr | Analytical Hessian, clipped at $10^{15}$ to prevent overflow |
+| `'frank_wolfe'` | Implicit (aggregate $x_e$) | Frank-Wolfe | Scales to hundreds of OD pairs; $O(1/k)$ convergence |
+
+The difference between SO and WE is only in the **objective function**:
+
+| | SO objective | WE objective (Beckmann) |
+|---|---|---|
+| Function | $\sum_e x_e \cdot c_e(x_e)$ | $\sum_e \int_0^{x_e} c_e(t)\,dt$ |
+| Gradient | Marginal cost: $\text{mc}_e = c_e + x_e c_e'$ | Edge cost: $c_e$ |
+| Hessian (edge-flow) | $t_e^0 \alpha \beta (1+\beta) (x/\text{cap})^{\beta-1} / \text{cap}$ | $t_e^0 \alpha \beta (x/\text{cap})^{\beta-1} / \text{cap}$ |
+| Frank-Wolfe weights | Marginal costs (Pigouvian tax) | Edge costs (driver-perceived) |
+
+The formulation, algorithm, constraints, and convergence properties are identical — only the function being minimized changes.

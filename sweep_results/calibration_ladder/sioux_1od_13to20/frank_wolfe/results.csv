@@ -1,0 +1,3 @@
+method,solver,config_id,label,step_size,max_iter,n_restarts,fkm_delta,tlc_grid_step,n_total,n_valid,mean,median,std,min,max,p5,p95,elapsed_s
+fkm,frank_wolfe,1,fkm_A_conservative,0.0028,200,3,0.13,,30,30,1.0,1.0,0.0,1.0,1.0,1.0,1.0,0.7
+fkm,frank_wolfe,2,fkm_B_aggressive,0.02,200,3,5.0,,30,30,1.0,1.0,0.0,1.0,1.0,1.0,1.0,0.7

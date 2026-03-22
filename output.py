@@ -26,6 +26,12 @@ _PARAM_SHORT = {
 
 _META_KEYS = {'label', 'config_id'}
 
+_SOLVER_DISPLAY = {
+    'path':        ('path-flow', 'SLSQP'),
+    'edge':        ('edge-flow', 'trust-constr'),
+    'frank_wolfe': ('edge-flow', 'Frank-Wolfe'),
+}
+
 
 def config_subtitle(mcfg):
     """Short multi-line label showing all non-method, non-meta params."""
@@ -110,8 +116,19 @@ def save_scenario_csv(scenarios, configs, ratio_grid, method, method_dir):
 # Plot output
 # ---------------------------------------------------------------------------
 
+def _compute_default_poa(scenarios):
+    """Compute mean PoA (WE_no_delay / SO) from valid scenarios."""
+    poa_values = []
+    for s in scenarios:
+        if s is not None and s['so'] > 1e-12:
+            poa_values.append(s['sc_wardrop_naive'] / s['so'])
+    if not poa_values:
+        return None
+    return float(np.mean(poa_values))
+
+
 def plot_method_histograms(entries, method, net_display, od_label, method_dir,
-                           base_cfg):
+                           base_cfg, scenarios=None, real_data=False):
     """Generate a single PDF with histogram grid for one method's configs."""
     try:
         import matplotlib
@@ -123,10 +140,10 @@ def plot_method_histograms(entries, method, net_display, od_label, method_dir,
     if not entries:
         return
 
-    def _median(e):
+    def _mean(e):
         r = e[1]
-        return float(np.nanmedian(r)) if len(r) > 0 else float('inf')
-    entries_sorted = sorted(entries, key=_median)
+        return float(np.nanmean(r)) if len(r) > 0 else float('inf')
+    entries_sorted = sorted(entries, key=_mean)
 
     NCOLS = 4
     n = len(entries_sorted)
@@ -138,14 +155,32 @@ def plot_method_histograms(entries, method, net_display, od_label, method_dir,
                              sharey=False)
     axes_flat = np.array(axes).flatten() if n > 1 else [axes]
 
-    demand_lo, demand_hi = base_cfg['demand_range']
-    delay_lo,  delay_hi  = base_cfg['delay_budget_range']
+    poa_str = ''
+    if scenarios is not None:
+        poa = _compute_default_poa(scenarios)
+        if poa is not None:
+            poa_str = f'  |  PoA (WE/SO) = {poa:.4f}'
+
+    we_solver = base_cfg.get('we_solver', 'path')
+    so_solver = base_cfg.get('so_solver', 'path')
+    we_form, we_alg = _SOLVER_DISPLAY.get(we_solver, (we_solver, we_solver))
+    so_form, so_alg = _SOLVER_DISPLAY.get(so_solver, (so_solver, so_solver))
+    solver_line = (f"WE: {we_form}/{we_alg}  |  SO: {so_form}/{so_alg}")
+
+    if real_data:
+        subtitle_line = f"real data  |  sorted by mean"
+    else:
+        demand_lo, demand_hi = base_cfg['demand_range']
+        delay_lo,  delay_hi  = base_cfg['delay_budget_range']
+        subtitle_line = (f"demand \u2208 [{demand_lo}, {demand_hi}]  |  "
+                         f"delay budget \u2208 [{delay_lo}, {delay_hi}]  |  "
+                         f"sorted by mean")
+
     fig.suptitle(
         f"{_METHOD_DISPLAY.get(method, method)}  |  "
-        f"{net_display}  |  OD {od_label}\n"
-        f"demand \u2208 [{demand_lo}, {demand_hi}]  |  "
-        f"delay budget \u2208 [{delay_lo}, {delay_hi}]  |  "
-        f"sorted by median",
+        f"{net_display}  |  OD {od_label}{poa_str}\n"
+        f"{solver_line}\n"
+        f"{subtitle_line}",
         fontsize=11, fontweight='bold',
     )
 
@@ -175,7 +210,7 @@ def plot_method_histograms(entries, method, net_display, od_label, method_dir,
     for ax in axes_flat[n:]:
         ax.set_visible(False)
 
-    fig.tight_layout(rect=(0, 0, 1, 0.93))
+    fig.tight_layout(rect=(0, 0, 1, 0.90))
     filepath = os.path.join(method_dir, 'histograms.pdf')
     fig.savefig(filepath, bbox_inches='tight')
     plt.close(fig)
@@ -194,7 +229,7 @@ def save_od_config(od_dir, network_name, od_label, network, method_configs,
         'network':            network_name,
         'od_pair':            od_label,
         'num_edges':          len(network['edges']),
-        'num_paths':          len(network['paths']),
+        'num_paths':          len(network.get('paths', [])),
         'num_junctions':      len(network['junctions']),
         'junctions':          {str(j): inc for j, inc in network['junctions'].items()},
         'scenario_seed':      scenario_seed,

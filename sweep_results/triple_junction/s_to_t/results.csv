@@ -1,0 +1,2 @@
+method,config_id,label,step_size,max_iter,n_restarts,fkm_delta,tlc_grid_step,n_total,n_valid,mean,median,std,min,max,p5,p95,elapsed_s
+brute_force,1,brute_step5,,,,,5,30,30,1.0719881032204042,1.0192447957600643,0.11193605610034028,0.9999999738636929,1.3778854945347803,0.999999984632228,1.3332190996462894,12.9

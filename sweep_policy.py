@@ -14,16 +14,20 @@ Output structure (one CSV + plots per method):
 
 Usage:
     python sweep_policy.py
+    python sweep_policy.py path/to/config.json   # custom config file
 """
 
+import json
 import os
+import sys
 import time
 
 import numpy as np
 from joblib import Parallel, delayed
 from tqdm import tqdm
 
-from networks import get_network, sioux_falls_network, sioux_falls_multi_od
+from networks import (get_network, sioux_falls_network, sioux_falls_multi_od,
+                       sioux_falls_full_network)
 from simulation import sample_scenarios, run_method_on_scenario
 from output import (save_od_csv, save_scenario_csv, save_od_config,
                     plot_method_histograms)
@@ -31,78 +35,54 @@ from sioux_falls_network import OD_DEMAND
 
 
 # ===================================================================
-# EASY CONTROLS — edit these to configure the sweep
+# Load configuration from JSON
 # ===================================================================
 
-# --- Small networks (single built-in OD) ---
-SMALL_NETWORKS = []  # ['braess', 'double_junction_braess', 'triple_junction']
+_DEFAULT_CONFIG_FILE = os.path.join(os.path.dirname(__file__),
+                                    'sweep_policy_baseline.json')
 
-# --- Sioux Falls single-OD pairs (each run independently) ---
-SIOUX_FALLS_OD_PAIRS = []  # [(8, 13), (1, 20)]
-SIOUX_FALLS_MAX_PATHS = 20
-SIOUX_FALLS_MAX_PATH_LENGTH = 10
+def _load_sweep_config(path=None):
+    path = path or _DEFAULT_CONFIG_FILE
+    with open(path) as f:
+        return json.load(f)
 
-# --- Sioux Falls multi-OD ---
-SIOUX_FALLS_MULTI_OD = [(4, 20), (16, 13), (11, 20)]
-SIOUX_FALLS_MULTI_MAX_PATHS = 3
-SIOUX_FALLS_MULTI_MAX_PATH_LENGTH = 7
+_C = _load_sweep_config(sys.argv[1] if len(sys.argv) > 1 else None)
+
+# --- Networks ---
+_nets                       = _C['networks']
+SMALL_NETWORKS              = _nets['small']
+SIOUX_FALLS_OD_PAIRS        = [tuple(od) for od in _nets['sioux_falls_single_od']]
+SIOUX_FALLS_MAX_PATHS       = _nets['sioux_falls_single_max_paths']
+SIOUX_FALLS_MAX_PATH_LENGTH = _nets['sioux_falls_single_max_path_length']
+SIOUX_FALLS_MULTI_OD        = [tuple(od) for od in _nets['sioux_falls_multi_od']]
+SIOUX_FALLS_MULTI_MAX_PATHS       = _nets['sioux_falls_multi_max_paths']
+SIOUX_FALLS_MULTI_MAX_PATH_LENGTH = _nets['sioux_falls_multi_max_path_length']
+SIOUX_FALLS_FULL            = _nets['sioux_falls_full']
 
 # --- Scenario sampling ---
-N_SCENARIOS   = 30
-SCENARIO_SEED = 1
-N_CONFIGS     = 1
-LHS_SEED      = 42
-N_JOBS        = -1
+_ss           = _C['scenario_sampling']
+N_SCENARIOS   = _ss['n_scenarios']
+SCENARIO_SEED = _ss['scenario_seed']
+N_CONFIGS     = _ss['n_configs']
+LHS_SEED      = _ss['lhs_seed']
+
+# --- Parallelism & output ---
+N_JOBS     = _C['n_jobs']
+OUTPUT_DIR = _C['output_dir']
 
 # --- Real Sioux Falls parameters ---
-USE_REAL_COSTS   = False
-USE_REAL_DEMAND  = False
-REAL_NOISE_SIGMA = 0.2
+_rd              = _C['real_data']
+USE_REAL_COSTS   = _rd['use_real_costs']
+USE_REAL_DEMAND  = _rd['use_real_demand']
+REAL_NOISE_SIGMA = _rd['real_noise_sigma']
 
-# --- Output root ---
-OUTPUT_DIR = 'sweep_results'
-
-# ===================================================================
-# Base configuration
-# ===================================================================
-
-_BASE_CFG = {
-    'cost_function_type':   'bpr',
-    'bpr_alpha':            0.15,
-    'bpr_beta':             4,
-    'bpr_free_flow_range':  (0.0, 200.0),
-    'bpr_capacity_range':   (10, 50.0),
-    'delay_budget_range':   (20.0, 400.0),
-    'demand_range':         (5, 50),
-    'so_solver':            'edge',
-    'brute_force_n_jobs':   -1,
-}
-
+# --- Base solver config (lists from JSON work as tuples everywhere) ---
+_BASE_CFG  = _C['base_config']
 _META_KEYS = {'label', 'config_id'}
 
-# ===================================================================
-# Hyperparameter ranges per network scale
-# ===================================================================
-
-_FKM_RANGES = {
-    'small': {
-        'fkm_eta_over_delta':       ('log',  1e-4,  0.1),
-        'policy_search_max_iter':   ('int',  50,    450),
-        'policy_search_n_restarts': ('int',  1,     10),
-        'fkm_delta':                ('log',  0.1,   20.0),
-    },
-    'sioux': {
-        'fkm_eta_over_delta':       ('log',  1e-3,  0.1),
-        'policy_search_max_iter':   ('int',  50,    200),
-        'policy_search_n_restarts': ('int',  1,     2),
-        'fkm_delta':                ('log',  0.01,  1.0),
-    },
-}
-
-_BRUTE_FORCE = {
-    'small': {'grid_step': 5,  'n_steps': None},
-    'sioux': {'grid_step': 20, 'n_steps': 2},
-}
+# --- Hyperparameter ranges ---
+_FKM_RANGES = _C['fkm_ranges']
+_BRUTE_FORCE = _C['brute_force']
 
 
 # ===================================================================
@@ -180,9 +160,9 @@ def _build_brute_force_config(scale):
 def _make_method_configs(scale):
     """Build all method configs for the given scale ('small' or 'sioux')."""
     fkm_configs = _build_fkm_configs(_FKM_RANGES[scale])
-    # bf_configs = [_build_brute_force_config(scale)]
+    bf_configs = [_build_brute_force_config(scale)]
     return {
-        # 'brute_force': bf_configs,
+        'brute_force': bf_configs,
         'fkm': fkm_configs,
     }
 
@@ -191,13 +171,23 @@ def _make_method_configs(scale):
 # Task and config helpers
 # ===================================================================
 
-def _task_cfg(scale):
+def _solver_subfolder(task_base):
+    """Return a directory name encoding WE and SO formulation/solver."""
+    we = task_base.get('we_solver', 'path').replace('frank_wolfe', 'fw')
+    so = task_base.get('so_solver', 'path').replace('frank_wolfe', 'fw')
+    return f"WE_{we}__SO_{so}"
+
+
+def _task_cfg(scale, net_name=None):
     """Base config with real-cost/demand flags set per network scale."""
     cfg = dict(_BASE_CFG)
     is_sioux = (scale == 'sioux')
     cfg['use_real_costs']   = USE_REAL_COSTS if is_sioux else False
     cfg['use_real_demand']  = USE_REAL_DEMAND if is_sioux else False
     cfg['real_noise_sigma'] = REAL_NOISE_SIGMA if is_sioux else 0.0
+    if net_name == 'sioux_falls_full':
+        cfg['so_solver'] = 'frank_wolfe'
+        cfg['we_solver'] = 'frank_wolfe'
     return cfg
 
 
@@ -249,6 +239,10 @@ def _build_sweep_tasks():
         od_label = '+'.join(f'{o}to{d}' for o, d in SIOUX_FALLS_MULTI_OD)
         tasks.append((net, 'sioux_falls_multi', od_label, 'sioux'))
 
+    if SIOUX_FALLS_FULL:
+        net = sioux_falls_full_network()
+        tasks.append((net, 'sioux_falls_full', 'all_528_OD', 'sioux'))
+
     return tasks
 
 
@@ -256,9 +250,9 @@ def _build_sweep_tasks():
 # Per-method execution
 # ===================================================================
 
-def _run_method(method, configs, scenarios, network, scale):
+def _run_method(method, configs, scenarios, network, scale, net_name=None):
     """Run all configs for one method on all scenarios. Returns (per_cfg, ratio_grid)."""
-    base = _task_cfg(scale)
+    base = _task_cfg(scale, net_name)
     solver_cfgs = [_solver_cfg(mcfg, base) for mcfg in configs]
     n_cfgs = len(configs)
 
@@ -266,12 +260,17 @@ def _run_method(method, configs, scenarios, network, scale):
         r = run_method_on_scenario(scenario, network, scfg, si)
         return ci, si, r
 
-    outer_jobs = 1 if method == 'brute_force' else N_JOBS
+    if method == 'brute_force':
+        # Parallelise over scenarios; disable inner thread pool to avoid
+        # oversubscription (brute_force grid search uses ThreadPoolExecutor).
+        for scfg in solver_cfgs:
+            scfg['brute_force_n_jobs'] = 1
+
     jobs = [delayed(_run_one)(ci, si, s, scfg)
             for ci, scfg in enumerate(solver_cfgs)
             for si, s in enumerate(scenarios)]
 
-    gen = Parallel(n_jobs=outer_jobs, return_as='generator')(jobs)
+    gen = Parallel(n_jobs=N_JOBS, return_as='generator')(jobs)
 
     per_cfg = [[] for _ in configs]
     ratio_grid = np.full((len(scenarios), n_cfgs), np.nan)
@@ -319,7 +318,7 @@ def _collect_od_rows(method, configs, per_cfg, elapsed_s):
 def run_policy_sweep():
     tasks = _build_sweep_tasks()
     if not tasks:
-        print("Nothing to run. Set SMALL_NETWORKS or SIOUX_FALLS_OD_PAIRS.")
+        print("Nothing to run. Set networks in sweep_policy_baseline.json.")
         return
 
     total_csvs = 0
@@ -329,8 +328,11 @@ def run_policy_sweep():
 
         print(f"\n{'='*65}")
         print(f"Network : {net_name}  |  OD: {od_label}")
-        print(f"Paths   : {len(network['paths'])}  |  "
-              f"Junctions: {len(network['junctions'])}  |  Scale: {scale}")
+        n_paths = len(network.get('paths', []))
+        solver_info = 'frank_wolfe' if 'paths' not in network else 'path/edge'
+        print(f"Paths   : {n_paths}  |  "
+              f"Junctions: {len(network['junctions'])}  |  "
+              f"Scale: {scale}  |  Solver: {solver_info}")
         print(f"Configs : {n_total_cfgs}  |  Scenarios: {N_SCENARIOS}")
         print(f"{'='*65}")
 
@@ -338,13 +340,15 @@ def run_policy_sweep():
         print(f"  Sampling {N_SCENARIOS} scenarios (seed={SCENARIO_SEED}) ...",
               flush=True)
         t_s = time.time()
-        scenarios = sample_scenarios(network, _task_cfg(scale),
+        task_base = _task_cfg(scale, net_name)
+        scenarios = sample_scenarios(network, task_base,
                                      N_SCENARIOS, SCENARIO_SEED)
         n_valid  = sum(1 for s in scenarios if s is not None)
         print(f"  {n_valid}/{N_SCENARIOS} valid  ({time.time()-t_s:.1f}s)\n")
 
         # Save config
-        od_dir = os.path.join(OUTPUT_DIR, net_name, od_label)
+        od_dir = os.path.join(OUTPUT_DIR, net_name,
+                              _solver_subfolder(task_base), od_label)
         os.makedirs(od_dir, exist_ok=True)
         save_od_config(od_dir, net_name, od_label, network,
                        method_configs, scale, _BASE_CFG, _FKM_RANGES[scale],
@@ -362,7 +366,7 @@ def run_policy_sweep():
 
             t_method = time.time()
             per_cfg, ratio_grid = _run_method(method, configs, scenarios,
-                                              network, scale)
+                                              network, scale, net_name)
             elapsed = round(time.time() - t_method, 1)
 
             od_rows, plot_entries = _collect_od_rows(method, configs,
@@ -372,8 +376,10 @@ def run_policy_sweep():
             save_scenario_csv(scenarios, configs, ratio_grid,
                               method, method_dir)
             net_display = net_name.replace('_', ' ').title()
+            is_real = (USE_REAL_COSTS or USE_REAL_DEMAND)
             plot_method_histograms(plot_entries, method, net_display,
-                                   od_label, method_dir, _BASE_CFG)
+                                   od_label, method_dir, task_base,
+                                   scenarios=scenarios, real_data=is_real)
             print(f"    {method} done ({elapsed}s)")
 
         csv_path = save_od_csv(all_od_rows, od_dir)
