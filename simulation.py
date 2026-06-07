@@ -1,4 +1,9 @@
-"""TLC policy search and scenario sampling."""
+"""TLC policy search and scenario sampling.
+
+Delay allocation is movement-based: each junction's delay budget is split
+among (in_edge, out_edge) movements rather than incoming edges. The flat
+movement-delay vector is converted to per-path delays before calling solvers.
+"""
 
 import itertools
 import os
@@ -107,29 +112,52 @@ def real_demand(network, noise_sigma=0.0):
 
 
 # ---------------------------------------------------------------------------
-# Delay vector construction
+# Movement-delay vector construction
 # ---------------------------------------------------------------------------
 
-def _build_delay_vector(num_edges, junctions, splits):
-    """Turn per-junction splits into a flat delay vector indexed by edge."""
-    delays = np.zeros(num_edges)
-    for j, edges in junctions.items():
-        for i, e in enumerate(edges):
-            delays[e] = splits[j][i]
+def _build_delay_vector(network, splits):
+    """Turn per-junction splits into a flat movement-delay vector.
+
+    splits: {junction_node: list of floats} with len matching movements[j].
+    Returns np.array of shape (num_movements,).
+    """
+    movements = network['movements']
+    offsets = network['movement_offsets']
+    num_mov = network['num_movements']
+    delays = np.zeros(num_mov)
+    for j, movs in movements.items():
+        off = offsets[j]
+        for i in range(len(movs)):
+            delays[off + i] = splits[j][i]
     return delays
 
 
-def naive_delay_vector(num_edges, junctions, junction_totals):
-    """Randomly split each junction's budget (Dirichlet) among its incoming edges."""
+def naive_delay_vector(network, junction_totals):
+    """Randomly split each junction's budget (Dirichlet) among its movements."""
+    movements = network['movements']
     splits = {}
-    for j, edges in junctions.items():
-        k = len(edges)
+    for j, movs in movements.items():
+        k = len(movs)
         if k == 1:
             splits[j] = [junction_totals[j]]
         else:
             props = np.random.dirichlet(np.ones(k))
             splits[j] = (props * junction_totals[j]).tolist()
-    return _build_delay_vector(num_edges, junctions, splits)
+    return _build_delay_vector(network, splits)
+
+
+def _movement_delays_to_path_delays(network, movement_delays):
+    """Convert flat movement-delay vector to per-path total delays.
+
+    For each path, sums the movement delays at every junction it traverses.
+    Returns np.array of shape (num_paths,).
+    """
+    num_paths = len(network['paths'])
+    path_delays = np.zeros(num_paths)
+    for p, indices in enumerate(network['path_movement_indices']):
+        for idx in indices:
+            path_delays[p] += movement_delays[idx]
+    return path_delays
 
 
 # ---------------------------------------------------------------------------
@@ -148,12 +176,17 @@ def _project_to_simplex(v, total):
     return np.maximum(v - theta, 0.0)
 
 
-def _project_delays(delays, junction_totals, junctions, num_edges):
-    """Project delay vector onto the product simplex (one per junction)."""
-    projected = np.zeros(num_edges)
-    for j, edge_indices in junctions.items():
-        projected[edge_indices] = _project_to_simplex(
-            delays[edge_indices], junction_totals[j])
+def _project_delays(delays, junction_totals, network):
+    """Project movement-delay vector onto the product simplex (one per junction)."""
+    movements = network['movements']
+    offsets = network['movement_offsets']
+    num_mov = network['num_movements']
+    projected = np.zeros(num_mov)
+    for j, movs in movements.items():
+        off = offsets[j]
+        k = len(movs)
+        projected[off:off + k] = _project_to_simplex(
+            delays[off:off + k], junction_totals[j])
     return projected
 
 
@@ -171,24 +204,23 @@ def _integer_compositions(total, parts):
             yield (i,) + rest
 
 
-def _junction_split_options(total, num_edges, step):
-    """All grid-aligned splits of `total` among `num_edges` edges."""
-    if num_edges == 1:
+def _junction_split_options(total, num_items, step):
+    """All grid-aligned splits of `total` among `num_items` movements."""
+    if num_items == 1:
         return [[total]]
     num_steps = max(int(round(total / step)), 0)
     return [[c * step for c in combo]
-            for combo in _integer_compositions(num_steps, num_edges)]
+            for combo in _integer_compositions(num_steps, num_items)]
 
 
 def tlc_grid_search(network, cost_functions, junction_totals, demand, config):
-    """Brute-force grid search over delay splits to minimise Wardrop SC.
+    """Brute-force grid search over movement-delay splits to minimise Wardrop SC.
 
     Grid points are evaluated in parallel using threads (GIL released by
     numpy/scipy).
     """
-    junctions = network['junctions']
-    num_edges = len(network['edges'])
-    junction_names = list(junctions.keys())
+    movements = network['movements']
+    junction_names = list(movements.keys())
     we_method = config.get('we_solver', 'path')
     fw_tol = config.get('fw_tol', 1e-8)
     fw_max_iter = config.get('fw_max_iter', 5000)
@@ -196,14 +228,14 @@ def tlc_grid_search(network, cost_functions, junction_totals, demand, config):
     n_steps = config.get('brute_force_n_steps')
     if n_steps is not None:
         option_lists = [
-            _junction_split_options(junction_totals[j], len(junctions[j]),
+            _junction_split_options(junction_totals[j], len(movements[j]),
                                     junction_totals[j] / n_steps)
             for j in junction_names
         ]
     else:
         step = config['tlc_grid_step']
         option_lists = [
-            _junction_split_options(junction_totals[j], len(junctions[j]), step)
+            _junction_split_options(junction_totals[j], len(movements[j]), step)
             for j in junction_names
         ]
 
@@ -213,9 +245,10 @@ def tlc_grid_search(network, cost_functions, junction_totals, demand, config):
 
     def _eval(combo):
         splits = dict(zip(junction_names, combo))
-        delays = _build_delay_vector(num_edges, junctions, splits)
+        mov_delays = _build_delay_vector(network, splits)
+        path_delays = _movement_delays_to_path_delays(network, mov_delays)
         _, _, sc = solve_wardrop_equilibrium(network, cost_functions,
-                                             delays, demand,
+                                             path_delays, demand,
                                              method=we_method,
                                              fw_tol=fw_tol,
                                              fw_max_iter=fw_max_iter)
@@ -239,14 +272,13 @@ def tlc_grid_search(network, cost_functions, junction_totals, demand, config):
 # ---------------------------------------------------------------------------
 
 def tlc_fkm_search(network, cost_functions, junction_totals, demand, config):
-    """FKM one-point bandit policy search over the delay simplex.
+    """FKM one-point bandit policy search over the movement-delay simplex.
 
     Samples a random direction in the tangent space, evaluates SC at the
     perturbed point, and uses a one-point gradient estimate. Only 2 WE
     solves per iteration.
     """
-    junctions = network['junctions']
-    num_edges = len(network['edges'])
+    movements = network['movements']
     max_iter   = config['policy_search_max_iter']
     n_restarts = config['policy_search_n_restarts']
     eta        = config['policy_search_step_size']
@@ -257,51 +289,63 @@ def tlc_fkm_search(network, cost_functions, junction_totals, demand, config):
 
     _fw = dict(fw_tol=fw_tol, fw_max_iter=fw_max_iter_cfg)
 
-    dim = sum(len(edges) - 1 for edges in junctions.values())
+    dim = sum(len(movs) - 1 for movs in movements.values())
     if dim == 0:
-        d = naive_delay_vector(num_edges, junctions, junction_totals)
+        d = naive_delay_vector(network, junction_totals)
+        pd = _movement_delays_to_path_delays(network, d)
         _, _, sc = solve_wardrop_equilibrium(network, cost_functions,
-                                             d, demand, method=we_method,
+                                             pd, demand, method=we_method,
                                              **_fw)
         return sc
 
     best_sc = float('inf')
     for _ in range(n_restarts):
-        d = naive_delay_vector(num_edges, junctions, junction_totals)
+        d = naive_delay_vector(network, junction_totals)
+        pd = _movement_delays_to_path_delays(network, d)
         _, _, sc = solve_wardrop_equilibrium(network, cost_functions,
-                                             d, demand, method=we_method,
+                                             pd, demand, method=we_method,
                                              **_fw)
         best_sc = min(best_sc, sc)
 
         for _ in range(max_iter):
-            u = _sample_tangent_direction(junctions, num_edges)
+            u = _sample_tangent_direction(network)
             if u is None:
                 continue
 
             d_perturbed = _project_delays(d + delta * u, junction_totals,
-                                          junctions, num_edges)
+                                          network)
+            pd_perturbed = _movement_delays_to_path_delays(network, d_perturbed)
             _, _, sc_perturbed = solve_wardrop_equilibrium(
-                network, cost_functions, d_perturbed, demand,
+                network, cost_functions, pd_perturbed, demand,
                 method=we_method, **_fw)
 
-            g_hat = (dim / delta) * sc_perturbed * u
+            g_hat = (dim / delta) * (sc_perturbed - sc) * u
             d = _project_delays(d - eta * g_hat, junction_totals,
-                                junctions, num_edges)
+                                network)
+            pd = _movement_delays_to_path_delays(network, d)
             _, _, sc = solve_wardrop_equilibrium(network, cost_functions,
-                                                 d, demand,
+                                                 pd, demand,
                                                  method=we_method, **_fw)
             best_sc = min(best_sc, sc)
 
     return best_sc
 
 
-def _sample_tangent_direction(junctions, num_edges):
-    """Sample a unit vector from the tangent space of the product simplex."""
-    u = np.zeros(num_edges)
-    for j, edge_indices in junctions.items():
-        raw = np.random.randn(len(edge_indices))
+def _sample_tangent_direction(network):
+    """Sample a unit vector from the tangent space of the product simplex.
+
+    Operates in the movement-delay space (flat vector of length num_movements).
+    """
+    movements = network['movements']
+    offsets = network['movement_offsets']
+    num_mov = network['num_movements']
+    u = np.zeros(num_mov)
+    for j, movs in movements.items():
+        off = offsets[j]
+        k = len(movs)
+        raw = np.random.randn(k)
         raw -= raw.mean()
-        u[edge_indices] = raw
+        u[off:off + k] = raw
     norm = np.linalg.norm(u)
     if norm < 1e-12:
         return None
@@ -314,9 +358,15 @@ def _sample_tangent_direction(junctions, num_edges):
 # ---------------------------------------------------------------------------
 
 def _sample_one_scenario(network, config, zero_freeflow_edges):
-    """Draw one scenario (costs, demand, delays, SO, WE). Returns dict or None."""
-    junctions = network['junctions']
+    """Draw one scenario (costs, demand, delays, SO, WE). Returns dict or None.
+
+    SO is computed under the naive (default) delay allocation so that the
+    metric SC_min_TLC / SO reflects performance relative to the best possible
+    routing given the default traffic-light schedule.
+    """
     num_edges = len(network['edges'])
+    has_paths = 'paths' in network
+    num_paths = len(network['paths']) if has_paths else 0
     so_method = config.get('so_solver', 'path')
 
     use_real_costs  = config.get('use_real_costs', False)
@@ -330,19 +380,33 @@ def _sample_one_scenario(network, config, zero_freeflow_edges):
               else sample_demand(network, config))
     demand = demand * config.get('demand_multiplier', 1.0)
     junction_totals = sample_junction_delays(network, config)
-    naive_delays = naive_delay_vector(num_edges, junctions, junction_totals)
+
+    if has_paths:
+        naive_mov_delays = naive_delay_vector(network, junction_totals)
+        naive_path_delays = _movement_delays_to_path_delays(network, naive_mov_delays)
+    else:
+        naive_mov_delays = None
+        naive_path_delays = None
 
     we_method = config.get('we_solver', 'path')
     fw_tol = config.get('fw_tol', 1e-8)
     fw_max_iter = config.get('fw_max_iter', 5000)
 
-    zero_delays = np.zeros(num_edges)
-    _, _, so = solve_social_optimum(network, cost_functions, zero_delays,
+    so_path_delays = (naive_path_delays if naive_path_delays is not None
+                      else np.zeros(num_paths))
+    _, _, so = solve_social_optimum(network, cost_functions, so_path_delays,
                                      demand, method=so_method,
                                      fw_tol=fw_tol, fw_max_iter=fw_max_iter)
-    _, _, sc_wardrop_naive = solve_wardrop_equilibrium(
-        network, cost_functions, naive_delays, demand, method=we_method,
-        fw_tol=fw_tol, fw_max_iter=fw_max_iter)
+
+    if naive_path_delays is not None:
+        _, _, sc_wardrop_naive = solve_wardrop_equilibrium(
+            network, cost_functions, naive_path_delays, demand, method=we_method,
+            fw_tol=fw_tol, fw_max_iter=fw_max_iter)
+    else:
+        # No paths — WE with delays not available; use zero-delay WE as baseline
+        _, _, sc_wardrop_naive = solve_wardrop_equilibrium(
+            network, cost_functions, np.zeros(num_paths), demand, method=we_method,
+            fw_tol=fw_tol, fw_max_iter=fw_max_iter)
 
     if (so < 1e-12 or not np.isfinite(so)
             or not np.isfinite(sc_wardrop_naive)):
@@ -352,7 +416,7 @@ def _sample_one_scenario(network, config, zero_freeflow_edges):
         'cost_functions':   cost_functions,
         'demand':           demand,
         'junction_totals':  junction_totals,
-        'naive_delays':     naive_delays,
+        'naive_mov_delays': naive_mov_delays,
         'so':               so,
         'sc_wardrop_naive': sc_wardrop_naive,
     }
@@ -374,10 +438,55 @@ def sample_scenarios(network, config, N, seed):
     return scenarios
 
 
+def sample_scenarios_filtered(network, config, target_n, seed,
+                               min_poa=None, max_factor=20):
+    """Draw scenarios until target_n pass the PoA filter.
+
+    Samples sequentially from a single random stream (reproducible given seed).
+    Stops when target_n scenarios with naive PoA >= min_poa are collected, or
+    after max_factor * target_n total draws (whichever comes first).
+
+    min_poa: minimum sc_wardrop_naive / so to accept a scenario.
+             Pass None (or <= 1.0) to disable filtering and behave like
+             sample_scenarios(N=target_n).
+
+    Returns (scenarios, n_drawn):
+        scenarios  -- list of accepted scenario dicts (length <= target_n)
+        n_drawn    -- total draws attempted (for reporting acceptance rate)
+    """
+    np.random.seed(seed)
+    zero_freeflow_edges = network.get('zero_freeflow_edges', set())
+    use_filter = min_poa is not None and min_poa > 1.0
+
+    accepted = []
+    n_drawn = 0
+    cap = max_factor * target_n
+
+    while len(accepted) < target_n and n_drawn < cap:
+        s = _sample_one_scenario(network, config, zero_freeflow_edges)
+        n_drawn += 1
+        if s is None:
+            continue
+        if use_filter and s['sc_wardrop_naive'] / s['so'] < min_poa:
+            continue
+        accepted.append(s)
+        if len(accepted) % max(1, target_n // 10) == 0:
+            print(f"    accepted {len(accepted)}/{target_n} "
+                  f"(drawn {n_drawn})", flush=True)
+
+    if len(accepted) < target_n:
+        print(f"    WARNING: only {len(accepted)}/{target_n} scenarios "
+              f"passed PoA>={min_poa} after {n_drawn} draws "
+              f"(cap={cap})")
+
+    return accepted, n_drawn
+
+
 def run_method_on_scenario(scenario, network, config, method_seed):
     """Run configured policy search on one pre-sampled scenario.
 
-    Returns ratio = SC_min_TLC / SO, or None if scenario is None.
+    Returns ratio = SC_min_TLC / SO_naive_delay, or None if scenario is None.
+    SO is computed under the naive delay allocation (see _sample_one_scenario).
     """
     if scenario is None:
         return None

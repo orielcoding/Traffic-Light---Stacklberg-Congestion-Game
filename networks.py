@@ -6,6 +6,10 @@ Each network is a dict with:
   - edges: list of (from_node, to_node)
   - junctions: dict mapping node -> list of incoming edge indices
     (only nodes with >1 incoming edge AND at least 1 outgoing edge)
+  - movements: dict mapping junction node -> list of (in_edge, out_edge) pairs
+  - movement_offsets: dict mapping junction node -> start index in flat delay vector
+  - num_movements: total number of movements across all junctions
+  - path_movement_indices: for each path, list of flat indices into movement vector
   - od_pair: (origin, destination)
   - paths: list of paths, each path is a list of edge indices
 """
@@ -34,6 +38,66 @@ def _compute_zero_freeflow_edges(edges, junctions):
         if len(outgoing) == 1:
             zero_ff.add(outgoing[0])
     return zero_ff
+
+
+def _compute_movements(edges, paths, junctions):
+    """Derive (in_edge, out_edge) movement pairs at each junction from topology.
+
+    Movements are defined by network topology, not by which routes exist:
+    every (in_edge, out_edge) pair where in_edge ends at the junction and
+    out_edge starts from it is included. This ensures the delay allocation
+    vector is scenario-independent.
+
+    Returns (movements, offsets, num_movements, path_movement_indices).
+      movements:  {node: [(in_e, out_e), ...]}
+      offsets:    {node: start_index} in the flat movement-delay vector
+      num_movements: total dimension of the flat vector
+      path_movement_indices: list-of-lists, path_movement_indices[p] = [flat_idx, ...]
+    """
+    movements = {}
+    for j, incoming in junctions.items():
+        outgoing = [i for i, (u, v) in enumerate(edges) if u == j]
+        movements[j] = [(in_e, out_e) for in_e in incoming for out_e in outgoing]
+
+    # Deterministic ordering by string representation of junction key
+    junction_order = sorted(movements.keys(), key=str)
+    offsets = {}
+    pos = 0
+    for j in junction_order:
+        offsets[j] = pos
+        pos += len(movements[j])
+    num_movements = pos
+
+    # Reverse lookup: (node, in_e, out_e) -> flat index
+    mov_to_idx = {}
+    for j in junction_order:
+        for i, (in_e, out_e) in enumerate(movements[j]):
+            mov_to_idx[(j, in_e, out_e)] = offsets[j] + i
+
+    # For each path, list of flat indices of movements it traverses
+    path_movement_indices = []
+    for path in paths:
+        indices = []
+        for idx in range(len(path) - 1):
+            in_e = path[idx]
+            out_e = path[idx + 1]
+            node = edges[in_e][1]
+            if node in junctions:
+                indices.append(mov_to_idx[(node, in_e, out_e)])
+        path_movement_indices.append(indices)
+
+    return movements, offsets, num_movements, path_movement_indices
+
+
+def _add_movements(net):
+    """Compute and store movement data in a network dict (in-place). Returns net."""
+    movs, offsets, num_mov, pmi = _compute_movements(
+        net['edges'], net['paths'], net['junctions'])
+    net['movements'] = movs
+    net['movement_offsets'] = offsets
+    net['num_movements'] = num_mov
+    net['path_movement_indices'] = pmi
+    return net
 
 
 # ---------------------------------------------------------------------------
@@ -94,153 +158,13 @@ def _enumerate_simple_paths(edges, origin, dest, max_paths=None,
     return all_paths
 
 
-def _load_sioux_falls_real_params():
-    """Load real Sioux Falls BPR parameters and OD demand table."""
-    from sioux_falls_network import (EDGES, FREE_FLOW_TIMES, CAPACITIES,
-                                     ALPHA, BETA, OD_DEMAND)
-    return {
-        'edges': list(EDGES),
-        'free_flow_times': FREE_FLOW_TIMES,
-        'capacities': CAPACITIES,
-        'alpha': ALPHA,
-        'beta': BETA,
-        'od_demand': OD_DEMAND,
-    }
-
-
-def _path_junctions(edges, paths):
-    """Compute junctions restricted to edges that appear on at least one path.
-
-    Returns (junctions, path_edges, path_nodes).
-    """
-    path_edges = set()
-    path_nodes = set()
-    for p in paths:
-        path_edges.update(p)
-        for e_idx in p:
-            u, v = edges[e_idx]
-            path_nodes.add(u)
-            path_nodes.add(v)
-
-    junctions = {}
-    for node in path_nodes:
-        incoming = [i for i in range(len(edges))
-                    if edges[i][1] == node and i in path_edges]
-        outgoing = [i for i in range(len(edges))
-                    if edges[i][0] == node and i in path_edges]
-        if len(incoming) > 1 and len(outgoing) > 0:
-            junctions[node] = incoming
-
-    return junctions, path_edges, path_nodes
-
-
-def sioux_falls_network(od_pair, max_paths=20, max_path_length=10):
-    """Build a network dict for Sioux Falls with a specific OD pair."""
-    from sioux_falls_network import EDGES
-
-    edges = list(EDGES)
-    nodes = list(range(1, 25))
-
-    paths = _enumerate_simple_paths(edges, od_pair[0], od_pair[1],
-                                    max_paths=max_paths,
-                                    max_length=max_path_length)
-    if not paths:
-        raise ValueError(f"No paths found for OD pair {od_pair} with "
-                         f"max_paths={max_paths}, max_length={max_path_length}")
-
-    junctions, path_edges, _ = _path_junctions(edges, paths)
-    name = f'sioux_falls_{od_pair[0]}to{od_pair[1]}'
-    print(f'{name}: {len(paths)} paths, {len(junctions)} junctions, '
-          f'{len(path_edges)} active edges')
-
-    return {
-        'name': name,
-        'nodes': nodes,
-        'edges': edges,
-        'junctions': junctions,
-        'zero_freeflow_edges': _compute_zero_freeflow_edges(edges, junctions),
-        'od_pair': od_pair,
-        'paths': paths,
-        'real_params': _load_sioux_falls_real_params(),
-    }
-
-
-def sioux_falls_multi_od(od_pairs, max_paths=20, max_path_length=10):
-    """Build a multi-OD Sioux Falls network.
-
-    All OD pairs share the same edges and junctions. Each OD pair gets its
-    own set of paths with separate flow conservation.
-    """
-    from sioux_falls_network import EDGES
-
-    edges = list(EDGES)
-    nodes = list(range(1, 25))
-
-    all_paths = []
-    od_path_ranges = []
-    for od in od_pairs:
-        paths = _enumerate_simple_paths(edges, od[0], od[1],
-                                        max_paths=max_paths,
-                                        max_length=max_path_length)
-        if not paths:
-            raise ValueError(f"No paths found for OD pair {od}")
-        start = len(all_paths)
-        all_paths.extend(paths)
-        od_path_ranges.append((start, len(all_paths)))
-
-    junctions, path_edges, _ = _path_junctions(edges, all_paths)
-    od_str = '+'.join(f'{o}to{d}' for o, d in od_pairs)
-    name = f'sioux_falls_multi_{od_str}'
-    print(f'{name}: {len(od_pairs)} OD pairs, {len(all_paths)} total paths, '
-          f'{len(junctions)} junctions, {len(path_edges)} active edges')
-
-    return {
-        'name': name,
-        'nodes': nodes,
-        'edges': edges,
-        'junctions': junctions,
-        'zero_freeflow_edges': _compute_zero_freeflow_edges(edges, junctions),
-        'od_pairs': od_pairs,
-        'od_path_ranges': od_path_ranges,
-        'paths': all_paths,
-        'real_params': _load_sioux_falls_real_params(),
-    }
-
-
-def sioux_falls_full_network():
-    """Build full Sioux Falls network (528 OD pairs) for Frank-Wolfe solver.
-
-    No path enumeration — uses Dijkstra-based shortest paths at solve time.
-    """
-    from sioux_falls_network import EDGES, OD_DEMAND
-
-    edges = list(EDGES)
-    nodes = list(range(1, 25))
-    junctions = _compute_junctions(nodes, edges)
-    od_pairs = list(OD_DEMAND.keys())
-
-    print(f'sioux_falls_full: {len(od_pairs)} OD pairs, '
-          f'{len(junctions)} junctions, {len(edges)} edges')
-
-    return {
-        'name': 'sioux_falls_full',
-        'nodes': nodes,
-        'edges': edges,
-        'junctions': junctions,
-        'zero_freeflow_edges': _compute_zero_freeflow_edges(edges, junctions),
-        'od_pairs': od_pairs,
-        'real_params': _load_sioux_falls_real_params(),
-    }
-
-
 def get_network(name, **kwargs):
     builders = {
+        'pof': POF_network,
         'pigou': pigou_network,
         'braess': braess_network,
         'double_junction_braess': double_junction_braess,
         'triple_junction': triple_junction,
-        'sioux_falls': sioux_falls_network,
-        'sioux_falls_full': sioux_falls_full_network,
     }
     if name not in builders:
         raise ValueError(f"Unknown network: {name}. Available: {list(builders)}")
@@ -252,7 +176,7 @@ def pigou_network():
     nodes = ['s', 't']
     edges = [('s', 't'), ('s', 't')]
     junctions = _compute_junctions(nodes, edges)
-    return {
+    return _add_movements({
         'name': 'pigou',
         'nodes': nodes,
         'edges': edges,
@@ -260,8 +184,28 @@ def pigou_network():
         'zero_freeflow_edges': _compute_zero_freeflow_edges(edges, junctions),
         'od_pair': ('s', 't'),
         'paths': [[0], [1]],
-    }
+    })
 
+def POF_network():
+    """
+    nodes: origin, junction, destination. 2 parallel edges from origin to junction, 2 parallel edges from junction to destination.
+     s -> v (edge 0)
+     s -> v (edge 1)
+     v -> t (edge 2)
+     v -> t (edge 3)
+    """
+    nodes = ['s', 'v', 't']
+    edges = [('s', 'v'), ('s', 'v'), ('v', 't'), ('v', 't')]
+    junctions = _compute_junctions(nodes, edges)
+    return _add_movements({
+        'name': 'pof',
+        'nodes': nodes,
+        'edges': edges,
+        'junctions': junctions,
+        'zero_freeflow_edges': _compute_zero_freeflow_edges(edges, junctions),
+        'od_pair': ('s', 't'),
+        'paths': [[0, 2], [0, 3], [1, 2], [1, 3]],
+    })
 
 def braess_network():
     """
@@ -275,7 +219,7 @@ def braess_network():
     nodes = ['s', 'v', 'w', 't']
     edges = [('s', 'v'), ('s', 'w'), ('v', 'w'), ('v', 't'), ('w', 't')]
     junctions = _compute_junctions(nodes, edges)
-    return {
+    return _add_movements({
         'name': 'braess',
         'nodes': nodes,
         'edges': edges,
@@ -287,7 +231,7 @@ def braess_network():
             [1, 4],     # s -> w -> t
             [0, 2, 4],  # s -> v -> w -> t
         ],
-    }
+    })
 
 # 2junction braess
 def double_junction_braess():
@@ -304,7 +248,7 @@ def double_junction_braess():
     edges = [('s', 'v'), ('s', 'w'), ('v', 'w'), ('v', 't'), ('w', 't'), ('w', 'v')]
     junctions = _compute_junctions(nodes, edges)
     print(f'network has {len(junctions)} junctions')
-    return {
+    return _add_movements({
         'name': 'double_junction_braess',
         'nodes': nodes,
         'edges': edges,
@@ -317,7 +261,7 @@ def double_junction_braess():
             [0, 2, 4],  # s -> v -> w -> t
             [1, 5, 3],  # s -> w -> v -> t
         ],
-    }
+    })
 
 # three junction
 def triple_junction():
@@ -339,7 +283,7 @@ def triple_junction():
     edges = [('s', 'v'), ('s', 'w'), ('v', 'w'), ('v', 'u'), ('w', 'u'), ('w', 'v'), ('v', 't'), ('u', 't'), ('w', 't')]
     junctions = _compute_junctions(nodes, edges)
     print(f'network has {len(junctions)} junctions')
-    return {
+    return _add_movements({
         'name': 'triple_junction',
         'nodes': nodes,
         'edges': edges,
@@ -354,6 +298,6 @@ def triple_junction():
             [1, 4, 7],  # s -> w -> u -> t
             [1, 5, 6],  # s -> w -> v -> t
             [0, 2, 4, 7],  # s -> v -> w -> u -> t
-            [1, 5, 3, 6],  # s -> w -> v -> u -> t
+            [1, 5, 3, 7],  # s -> w -> v -> u -> t
         ],
-    }
+    })

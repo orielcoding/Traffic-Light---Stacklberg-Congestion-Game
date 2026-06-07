@@ -71,43 +71,124 @@ def save_od_csv(rows, od_dir):
     return csv_path
 
 
-def save_scenario_csv(scenarios, configs, ratio_grid, method, method_dir):
-    """Write a wide-format CSV: one row per scenario, one ratio column per config.
+def _bpr_edge_fields(num_edges):
+    """Return ordered BPR column names for all edges."""
+    return ([f"t0_{i}" for i in range(num_edges)]
+            + [f"cap_{i}" for i in range(num_edges)])
 
-    Columns: scenario_id, demand, so, sc_wardrop_naive,
-             total_delay_budget, ratio_cfg01, ratio_cfg02, ...,
-             min_ratio, max_ratio, mean_ratio
+
+def save_scenario_csv(scenarios, configs, ratio_grid, method, method_dir,
+                      min_poa=None):
+    """Write a wide-format CSV: one row per scenario.
+
+    Single brute-force config: ratio columns simplified to a single 'ratio'.
+    Multi-config (FKM sweep): one ratio_cfg{N} column per config plus
+    min_ratio / max_ratio / mean_ratio cross-config summary.
+
+    Scenario columns (both modes):
+      scenario_id, demand, so, poa_naive, total_delay_budget,
+      naive_mov_delays, t0_{i}, cap_{i} (per edge),
+      demand_over_min_cap, delay_share
+
+    demand_over_min_cap = demand / min(edge capacities)
+      → congestion pressure; PoA tends to explode when this > 1.
+    delay_share = total_delay_budget / (demand * mean_t0)
+      → fraction of travel cost that is delay vs. free-flow time.
+
+    File name encodes n (accepted scenarios) and f (PoA filter threshold),
+    e.g. scenarios_n=50_f=1.5.csv or scenarios_n=100_f=none.csv.
     """
-    cfg_labels = [f"ratio_cfg{mcfg['config_id']:02d}" for mcfg in configs]
+    is_single_brute_force = (len(configs) == 1
+                             and configs[0].get('policy_search_method') == 'brute_force')
 
-    fields = (['scenario_id', 'demand', 'so', 'sc_wardrop_naive',
-               'total_delay_budget']
-              + cfg_labels
-              + ['min_ratio', 'max_ratio', 'mean_ratio'])
+    # Determine edge count from first valid scenario
+    first_s = next((s for s in scenarios if s is not None), None)
+    num_edges = len(first_s['cost_functions']) if first_s is not None else 0
+    edge_fields = _bpr_edge_fields(num_edges)
 
-    csv_path = os.path.join(method_dir, 'scenarios.csv')
+    # Ratio columns
+    if is_single_brute_force:
+        ratio_cols = ['ratio']
+    else:
+        ratio_cols = ([f"ratio_cfg{mcfg['config_id']:02d}" for mcfg in configs]
+                      + ['min_ratio', 'max_ratio', 'mean_ratio'])
+
+    fields = (['scenario_id', 'demand', 'so', 'poa_naive',
+               'total_delay_budget', 'naive_mov_delays']
+              + edge_fields
+              + ['demand_over_min_cap', 'delay_share']
+              + ratio_cols)
+
+    n_accepted = sum(1 for s in scenarios if s is not None)
+    f_tag = f"{min_poa}" if (min_poa is not None and min_poa > 1.0) else "none"
+    fname = f"scenarios_n={n_accepted}_f={f_tag}.csv"
+
+    csv_path = os.path.join(method_dir, fname)
     with open(csv_path, 'w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         for si, s in enumerate(scenarios):
             if s is None:
                 continue
-            row_ratios = ratio_grid[si]
-            valid = row_ratios[~np.isnan(row_ratios)]
+
+            cfs = s['cost_functions']
             d = s['demand']
+            demand_scalar = float(np.sum(d)) if not np.isscalar(d) else float(d)
             demand_str = round(d, 4) if np.isscalar(d) else '|'.join(f'{x:.4f}' for x in d)
+            total_budget = sum(s['junction_totals'].values())
+            poa_naive = round(s['sc_wardrop_naive'] / s['so'], 6) if s['so'] > 1e-12 else ''
+
+            # Naive movement delays as pipe-separated string
+            ndv = s.get('naive_mov_delays')
+            naive_delays_str = ('|'.join(f'{v:.4f}' for v in ndv)
+                                if ndv is not None else '')
+
+            # BPR params per edge (free_flow / capacity)
+            edge_row = {}
+            caps = []
+            t0s = []
+            for i, cf in enumerate(cfs):
+                t0  = getattr(cf, 'free_flow', None)
+                cap = getattr(cf, 'capacity',  None)
+                edge_row[f"t0_{i}"]  = round(t0,  4) if t0  is not None else ''
+                edge_row[f"cap_{i}"] = round(cap, 4) if cap is not None else ''
+                if cap is not None:
+                    caps.append(cap)
+                if t0 is not None:
+                    t0s.append(t0)
+
+            min_cap  = min(caps) if caps else None
+            mean_t0  = float(np.mean(t0s)) if t0s else None
+            demand_over_min_cap = (round(demand_scalar / min_cap, 4)
+                                   if min_cap and min_cap > 0 else '')
+            delay_share = (round(total_budget / (demand_scalar * mean_t0), 4)
+                           if mean_t0 and mean_t0 > 0 and demand_scalar > 0 else '')
+
             row = {
                 'scenario_id':        si,
                 'demand':             demand_str,
                 'so':                 round(s['so'], 4),
-                'sc_wardrop_naive':   round(s['sc_wardrop_naive'], 4),
-                'total_delay_budget': round(sum(s['junction_totals'].values()), 4),
+                'poa_naive':          poa_naive,
+                'total_delay_budget': round(total_budget, 4),
+                'naive_mov_delays':   naive_delays_str,
+                **edge_row,
+                'demand_over_min_cap': demand_over_min_cap,
+                'delay_share':         delay_share,
             }
-            for ci, lbl in enumerate(cfg_labels):
-                row[lbl] = round(ratio_grid[si, ci], 6) if not np.isnan(ratio_grid[si, ci]) else ''
-            row['min_ratio']  = round(float(np.nanmin(valid)), 6) if len(valid) else ''
-            row['max_ratio']  = round(float(np.nanmax(valid)), 6) if len(valid) else ''
-            row['mean_ratio'] = round(float(np.nanmean(valid)), 6) if len(valid) else ''
+
+            if is_single_brute_force:
+                r = ratio_grid[si, 0]
+                row['ratio'] = round(float(r), 6) if not np.isnan(r) else ''
+            else:
+                row_ratios = ratio_grid[si]
+                valid = row_ratios[~np.isnan(row_ratios)]
+                for ci, mcfg in enumerate(configs):
+                    lbl = f"ratio_cfg{mcfg['config_id']:02d}"
+                    row[lbl] = round(ratio_grid[si, ci], 6) if not np.isnan(ratio_grid[si, ci]) else ''
+                row['min_ratio']  = round(float(np.nanmin(valid)), 6) if len(valid) else ''
+                row['max_ratio']  = round(float(np.nanmax(valid)), 6) if len(valid) else ''
+                row['mean_ratio'] = round(float(np.nanmean(valid)), 6) if len(valid) else ''
+
             writer.writerow(row)
     return csv_path
 
@@ -116,20 +197,34 @@ def save_scenario_csv(scenarios, configs, ratio_grid, method, method_dir):
 # Plot output
 # ---------------------------------------------------------------------------
 
-def _compute_default_poa(scenarios):
-    """Compute mean PoA (WE_no_delay / SO) from valid scenarios."""
+def _compute_poa_stats(scenarios):
+    """Compute mean and min PoA (WE_naive / SO_naive) from valid scenarios.
+
+    Returns (mean_poa, min_poa) or (None, None) if no valid scenarios.
+    """
     poa_values = []
     for s in scenarios:
         if s is not None and s['so'] > 1e-12:
             poa_values.append(s['sc_wardrop_naive'] / s['so'])
     if not poa_values:
-        return None
-    return float(np.mean(poa_values))
+        return None, None
+    return float(np.mean(poa_values)), float(np.min(poa_values))
+
+
+def _compute_default_poa(scenarios):
+    """Compute mean PoA (WE_naive / SO_naive) from valid scenarios."""
+    mean_poa, _ = _compute_poa_stats(scenarios)
+    return mean_poa
 
 
 def plot_method_histograms(entries, method, net_display, od_label, method_dir,
-                           base_cfg, scenarios=None, real_data=False):
-    """Generate a single PDF with histogram grid for one method's configs."""
+                           base_cfg, scenarios=None, real_data=False,
+                           min_poa=None, n_requested=None):
+    """Generate a single PDF with histogram grid for one method's configs.
+
+    min_poa:     PoA filter threshold used when sampling (None = no filter).
+    n_requested: target number of scenarios requested (before filtering).
+    """
     try:
         import matplotlib
         matplotlib.use('Agg')
@@ -155,11 +250,22 @@ def plot_method_histograms(entries, method, net_display, od_label, method_dir,
                              sharey=False)
     axes_flat = np.array(axes).flatten() if n > 1 else [axes]
 
-    poa_str = ''
+    # --- scenario count and PoA stats ---
+    n_valid = sum(1 for s in (scenarios or []) if s is not None)
+    if n_requested is not None:
+        n_str = f"n={n_valid}/{n_requested}"
+    else:
+        n_str = f"n={n_valid}"
+
+    use_filter = (min_poa is not None and min_poa > 1.0)
+    filter_str = f"PoA filter\u2265{min_poa}" if use_filter else "no PoA filter"
+
+    poa_obs_str = ''
     if scenarios is not None:
-        poa = _compute_default_poa(scenarios)
-        if poa is not None:
-            poa_str = f'  |  PoA (WE/SO) = {poa:.4f}'
+        mean_poa_obs, min_poa_obs = _compute_poa_stats(scenarios)
+        if mean_poa_obs is not None:
+            poa_obs_str = (f'  |  PoA mean={mean_poa_obs:.4f}'
+                           f'  min={min_poa_obs:.4f}')
 
     we_solver = base_cfg.get('we_solver', 'path')
     so_solver = base_cfg.get('so_solver', 'path')
@@ -178,7 +284,8 @@ def plot_method_histograms(entries, method, net_display, od_label, method_dir,
 
     fig.suptitle(
         f"{_METHOD_DISPLAY.get(method, method)}  |  "
-        f"{net_display}  |  OD {od_label}{poa_str}\n"
+        f"{net_display}  |  OD {od_label}  |  "
+        f"{n_str}  |  {filter_str}{poa_obs_str}\n"
         f"{solver_line}\n"
         f"{subtitle_line}",
         fontsize=11, fontweight='bold',
@@ -195,14 +302,16 @@ def plot_method_histograms(entries, method, net_display, od_label, method_dir,
 
         median = float(np.nanmedian(ratios))
         mean   = float(np.nanmean(ratios))
-        ax.hist(ratios, bins=min(30, max(5, len(ratios) // 10)),
-                edgecolor='black', alpha=0.7)
+        n_bins = min(30, max(5, len(ratios) // 10))
+        if np.ptp(ratios) < 1e-12:
+            n_bins = 1
+        ax.hist(ratios, bins=n_bins, edgecolor='black', alpha=0.7)
         ax.axvline(median, color='blue',  linestyle='-',  linewidth=1.2,
                    label=f'med={median:.3f}')
         ax.axvline(mean,   color='red',   linestyle='--', linewidth=1.2,
                    label=f'\u03bc={mean:.3f}')
         ax.set_title(f"#{rank+1}  (cfg {cfg_id})\n{subtitle}", fontsize=7)
-        ax.set_xlabel('SC_min_TLC / SO', fontsize=7)
+        ax.set_xlabel('SC_min_TLC / SO_naive_delay', fontsize=7)
         ax.set_ylabel('Count', fontsize=7)
         ax.tick_params(labelsize=6)
         ax.legend(fontsize=6)
@@ -211,7 +320,9 @@ def plot_method_histograms(entries, method, net_display, od_label, method_dir,
         ax.set_visible(False)
 
     fig.tight_layout(rect=(0, 0, 1, 0.90))
-    filepath = os.path.join(method_dir, 'histograms.pdf')
+    f_tag = f"{min_poa}" if use_filter else "none"
+    fname = f"histograms_n={n_valid}_f={f_tag}.pdf"
+    filepath = os.path.join(method_dir, fname)
     fig.savefig(filepath, bbox_inches='tight')
     plt.close(fig)
 
@@ -232,6 +343,9 @@ def save_od_config(od_dir, network_name, od_label, network, method_configs,
         'num_paths':          len(network.get('paths', [])),
         'num_junctions':      len(network['junctions']),
         'junctions':          {str(j): inc for j, inc in network['junctions'].items()},
+        'num_movements':      network.get('num_movements', 0),
+        'movements':          {str(j): [[int(a), int(b)] for a, b in movs]
+                               for j, movs in network.get('movements', {}).items()},
         'scenario_seed':      scenario_seed,
         'n_scenarios':        n_scenarios,
         'n_configs_per_algo': n_configs,
